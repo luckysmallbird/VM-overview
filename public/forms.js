@@ -1,0 +1,142 @@
+const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+// 轉義文字中的 HTML 特殊字元。
+export const html = value => String(value ?? '').replace(/[&<>"']/g, symbol => escapeMap[symbol]);
+// 產生一個選項，依目前的值決定是否選取。
+export const option = (value, label, current) =>
+  '<option value="' + html(value) + '"' + (value === current ? ' selected' : '') + '>' + html(label) + '</option>';
+// 將值和標籤清單轉成下拉選項。
+export const options = (values, current) => values.map(([value, label]) => option(value, label, current)).join('');
+// 產生指定樣式和類型的按鈕。
+export const button = (label, type = 'submit', variant = 'primary') =>
+  '<button type="' + type + '" class="btn btn-' + variant + '">' + html(label) + '</button>';
+
+// 產生帶有標籤的下拉欄位。
+export function select(name, label, values, current = '', optional = false) {
+  return '<label class="field"><span>' + html(label) + '</span><select class="form-select" name="' + name + '"' +
+    (optional ? '' : ' required') + '>' + option('', optional ? '無' : '請選擇', current) +
+    options(values, current) + '</select></label>';
+}
+
+// 產生帶有標籤的單行輸入欄位。
+function input(name, label, value = '', type = 'text', required = true) {
+  return '<label class="field"><span>' + html(label) + '</span><input class="form-control" type="' + type +
+    '" name="' + name + '" value="' + html(value) + '"' + (required ? ' required' : '') + '></label>';
+}
+
+// 產生帶有標籤的多行文字欄位。
+function textarea(name, label, value = '', required = false) {
+  return '<label class="field full"><span>' + html(label) + '</span><textarea class="form-control" rows="4" name="' + name +
+    '"' + (required ? ' required' : '') + '>' + html(value) + '</textarea></label>';
+}
+
+// 產生可設定預設勾選狀態的核取方塊。
+function checkbox(name, label, enabled) {
+  return '<label class="check"><input name="' + name + '" type="checkbox"' + (enabled ? ' checked' : '') +
+    '><span>' + html(label) + '</span></label>';
+}
+
+// 產生一列可選取、移動或刪除的清單項目。
+const rosterRow = (values, current) => '<div class="roster-row"><select class="form-select" aria-label="選擇項目">' +
+  option('', '請選擇', '') + options(values, current) + '</select>' +
+  '<button type="button" class="btn btn-outline-secondary" data-move="-1">上移</button>' +
+  '<button type="button" class="btn btn-outline-secondary" data-move="1">下移</button>' +
+  '<button type="button" class="btn btn-outline-secondary" data-remove>移除</button></div>';
+
+// 產生可新增項目並調整順序的表單清單。
+function roster(name, label, values, selected = []) {
+  return '<fieldset class="field full" data-roster="' + name + '"><legend>' + html(label) + '</legend><div class="roster">' +
+    selected.map(value => rosterRow(values, value)).join('') + '</div><template>' + rosterRow(values, '') +
+    '</template><div><button type="button" class="btn btn-outline-secondary" data-add>加入項目</button></div></fieldset>';
+}
+
+// 處理清單項目的新增、移除及順序調整。
+export function configureRoster(form) {
+  form.addEventListener('click', event => {
+    const control = event.target.closest('button');
+    const field = control?.closest('[data-roster]');
+    if (!field) return;
+    if (control.hasAttribute('data-add')) field.querySelector('.roster').append(field.querySelector('template').content.cloneNode(true));
+    const row = control.closest('.roster-row');
+    if (!row) return;
+    if (control.hasAttribute('data-remove')) row.remove();
+    if (control.dataset.move === '-1' && row.previousElementSibling) row.before(row.previousElementSibling);
+    if (control.dataset.move === '1' && row.nextElementSibling) row.after(row.nextElementSibling);
+  });
+}
+
+// 讀取表單，轉換布林值、數字及有順序的清單欄位。
+export function formValue(form) {
+  const result = Object.fromEntries(new FormData(form));
+  for (const field of form.querySelectorAll('input[type=checkbox]')) result[field.name] = field.checked;
+  for (const field of form.querySelectorAll('input[type=number]')) result[field.name] = Number(field.value);
+  for (const field of form.querySelectorAll('[data-roster]')) {
+    result[field.dataset.roster] = [...field.querySelectorAll('.roster select')].map(item => item.value).filter(Boolean);
+  }
+  return result;
+}
+
+// 將資料清單轉成 ID 和顯示名稱的選項。
+const listed = values => values.map(item => [item.id, item.name || item.username]);
+// 用相同文字作為選項值和標籤。
+const values = choices => choices.map(choice => [choice, choice]);
+export const names = {
+  hosts: '主機', services: '服務', jumps: '跳板', credentials: '憑證', groups: '群組', suites: '命令群',
+  templates: '命令模板', users: '使用者',
+};
+
+// 依資料種類與目標類型產生設定表單欄位。
+export function editorFields(config, kind, item, target) {
+  const envs = values(config.environments);
+  const main = kind === 'users' ? '' : input('name', '名稱', item.name);
+  const targetField = '<input type="hidden" name="target" value="' + html(target) + '">';
+  switch (kind) {
+    case 'hosts':
+    case 'jumps': {
+      const base = main + input('host', '位址', item.host) + input('port', 'SSH 埠', item.port ?? 22, 'number') +
+        input('username', 'SSH 登入帳號', item.username) + input('fingerprint', 'SSH SHA256 主機指紋', item.fingerprint) +
+        select('credentialId', 'SSH 憑證', listed(config.credentials.filter(row => row.kind !== 'sudo')), item.credentialId);
+      if (kind === 'jumps') return base;
+      return base + select('env', '環境', envs, item.env) + checkbox('sudo', '允許 sudo', item.sudo) +
+        select('sudoCredentialId', 'sudo 憑證（免密碼時可留空）', listed(config.credentials.filter(row => row.kind === 'sudo')), item.sudoCredentialId, true) +
+        roster('jumps', '跳板順序', listed(config.jumps), item.jumps);
+    }
+    case 'services':
+      return main + select('hostId', '所在主機', config.hosts.map(host => [host.id, host.name + ' · ' + host.env]), item.hostId) +
+        select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查']], item.check ?? 'systemd') +
+        input('address', 'systemd 單元名稱或 HTTP(S) 網址', item.address);
+    case 'credentials':
+      return main + select('kind', '類型', [['password', 'SSH 密碼'], ['privateKey', 'SSH 私鑰'], ['sudo', 'sudo 密碼']], item.kind ?? 'password') +
+        '<div class="field full" data-secret="password">' + input('secret', item.id ? '新密碼（留空保留）' : '密碼', '', 'password', !item.id) + '</div>' +
+        '<div class="field full" data-secret="privateKey">' + textarea('secret', item.id ? '新私鑰（留空保留）' : '私鑰', '', !item.id) +
+        input('passphrase', '私鑰密語（選填）', '', 'password', false) + '</div>';
+    case 'groups': {
+      const available = config[target === 'host' ? 'hosts' : 'services'].map(record => {
+        const host = target === 'host' ? record : config.hosts.find(row => row.id === record.hostId);
+        return [record.id, target === 'host' ? record.name + ' · ' + host.env : record.name + ' · ' + host?.name];
+      });
+      return main + targetField + (config.user.role === 'admin' ? checkbox('shared', '開放給具備成員環境權限的使用者', item.shared) : '') +
+        roster('members', '群組成員', available, item.members);
+    }
+    case 'suites':
+      return main + targetField + roster('templates', '模板執行順序',
+        listed(config.templates.filter(template => template.target === target)), item.templates);
+    case 'templates':
+      return main + targetField + input('timeout', '逾時秒數（1–120）', item.timeout ?? 15, 'number') +
+        checkbox('published', '發布模板', item.published ?? false) +
+        (target === 'host' ? checkbox('elevated', '以 sudo 執行', item.elevated) +
+          textarea('command', '遠端命令', item.command, true) +
+          select('parser', '解析方式', [['text', '純文字'], ['json', 'JSON'], ['key', '鍵值'], ['regex', '正規表示式']], item.parser ?? 'text') +
+          input('selector', 'JSON 欄位路徑、鍵名或正規表示式', item.selector, 'text', false) +
+          '<div class="full"><details><summary>預覽輸出解析</summary>' + textarea('sample', '範例輸出') +
+          '<button type="button" class="btn btn-outline-secondary" data-preview>預覽解析</button><pre data-preview-result hidden></pre></details></div>'
+          : '') + roster('envs', '開放環境（留空代表不限）', envs, item.envs);
+    case 'users':
+      return input('username', '登入帳號', item.username) +
+        select('role', '角色', [['admin', 'admin'], ['dev', 'dev'], ['viewer', 'viewer']], item.role ?? 'viewer') +
+        input('password', item.id ? '新密碼（留空保留）' : '密碼（至少 12 字元）', '', 'password', !item.id) +
+        checkbox('active', '啟用帳號', item.active ?? true) + checkbox('elevated', '授權 DEV 提權', item.elevated) +
+        roster('envs', 'viewer 授權環境', envs, item.envs);
+    default:
+      return '';
+  }
+}

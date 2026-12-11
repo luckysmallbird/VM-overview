@@ -1,0 +1,303 @@
+import 'dotenv/config';
+import express from 'express';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+import { createStore, InputError, verifyPassword } from './store.js';
+import { canView, hostFor, resolveRun, saveEntity, visibleConfiguration } from './config.js';
+import { execute, parseOutput } from './execute.js';
+
+const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
+const sessionDuration = 8 * 60 * 60 * 1000;
+const batchLimit = 4;
+
+// 建立網站、API 路由、登入工作階段與查詢佇列。
+export function createApp({ store = createStore(), executor = execute } = {}) {
+  const app = express();
+  const sessions = new Map();
+  const attempts = new Map();
+  const pending = new Map();
+  const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: process.env.COOKIE_SECURE === 'true' };
+  let queue = Promise.resolve();
+
+  app.disable('x-powered-by');
+  app.set('query parser', false);
+  app.use((req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' https://cdn.jsdelivr.net; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    });
+    next();
+  });
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (!['GET', 'HEAD'].includes(req.method) && (req.get('X-VM-Overview') !== '1' || !req.is('application/json'))) {
+      throw new InputError('請求格式不符。', 403);
+    }
+    next();
+  });
+  app.use(express.json({ limit: '512kb', inflate: false }));
+
+  // 驗證登入資料，成功後建立工作階段與 Cookie。
+  app.post('/api/login', async (req, res) => {
+    const now = Date.now();
+    for (const [key, value] of attempts) if (value.until <= now) attempts.delete(key);
+    for (const [key, value] of sessions) if (value.until <= now) sessions.delete(key);
+    const rate = attempts.get(req.ip) || { count: 0, until: now + 60_000 };
+    if (rate.count >= 10) throw new InputError('登入嘗試過多，請稍後再試。', 429);
+    rate.count += 1;
+    attempts.set(req.ip, rate);
+    const { username, password } = req.body || {};
+    if (typeof username !== 'string' || typeof password !== 'string' || username.length > 64 || password.length > 256) {
+      throw new InputError('帳號或密碼不正確。', 401);
+    }
+    const user = (await store.read('users')).find(item => item.username === username && item.active);
+    if (!await verifyPassword(password, user?.passwordHash)) throw new InputError('帳號或密碼不正確。', 401);
+    attempts.delete(req.ip);
+    const token = randomBytes(32).toString('hex');
+    sessions.set(token, { userId: user.id, until: now + sessionDuration, passwordHash: user.passwordHash });
+    res.cookie('vm_session', token, { ...cookieOptions, maxAge: sessionDuration }).json({ ok: true });
+  });
+
+  // 以 Cookie 驗證工作階段，並重新確認帳號與密碼雜湊。
+  app.use('/api', async (req, res, next) => {
+    const token = (req.get('Cookie') || '').match(/(?:^|;\s*)vm_session=([a-f0-9]{64})(?:;|$)/)?.[1];
+    const session = token && sessions.get(token);
+    const user = session && session.until > Date.now() &&
+      (await store.read('users')).find(item => item.id === session.userId && item.active && item.passwordHash === session.passwordHash);
+    if (!user) {
+      if (token) sessions.delete(token);
+      throw new InputError('請先登入。', 401);
+    }
+    req.account = user;
+    req.token = token;
+    next();
+  });
+
+  // 使目前的工作階段失效並清除 Cookie。
+  app.post('/api/logout', (req, res) => {
+    sessions.delete(req.token);
+    res.clearCookie('vm_session', cookieOptions).json({ ok: true });
+  });
+  // 回傳目前使用者的基本資料與有權查看的設定。
+  app.get('/api/config', async (req, res) => {
+    const { id, username, role, elevated } = req.account;
+    const config = await store.configuration();
+    res.json({ user: { id, username, role, elevated }, ...visibleConfiguration(config, req.account) });
+  });
+
+  // 讓管理員用範例文字預覽解析結果。
+  app.post('/api/preview', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const { parser, selector = '', sample } = req.body || {};
+    if (!['text', 'json', 'regex', 'key'].includes(parser) || typeof sample !== 'string'
+        || Buffer.byteLength(sample) > 64 * 1024 || typeof selector !== 'string' || selector.length > 250
+        || (['regex', 'key'].includes(parser) && !selector.trim())) {
+      throw new InputError('請提供有效的解析方式、取值設定及範例輸出。');
+    }
+    try {
+      res.json({ value: await parseOutput(sample, parser, selector) });
+    } catch (error) {
+      throw new InputError(error.code === 'parse' ? error.message : '無法解析範例輸出。');
+    }
+  });
+
+  // 新增環境，並檢查名稱格式與重複項目。
+  app.put('/api/environments', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const environment = typeof req.body?.name === 'string' ? req.body.name.trim().toUpperCase() : '';
+    if (!/^[A-Z][A-Z0-9_-]{0,23}$/.test(environment)) throw new InputError('環境名稱須使用英文、數字、底線或連字號。');
+    await store.transaction(async () => {
+      const current = await store.read('environments');
+      if (current.includes(environment)) throw new InputError('環境已存在。');
+      await store.save('environments', [...current, environment]);
+    });
+    res.json({ ok: true });
+  });
+
+  // 匯出主機設定 JSON，保留憑證的 ID 引用。
+  app.get('/api/hosts/export', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    res.attachment('hosts.json').json(await store.read('hosts'));
+  });
+
+  // 在記憶體驗證整批主機設定，成功後一次寫入 JSON。
+  app.post('/api/hosts/import', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const records = req.body;
+    if (!Array.isArray(records) || !records.length || records.length > 100) throw new InputError('請提供 1 至 100 筆主機設定。');
+    const ids = records.flatMap(record => record?.id === undefined || record.id === '' ? [] : [record.id]);
+    if (ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(id)) || new Set(ids).size !== ids.length) {
+      throw new InputError('主機 ID 無效或重複。');
+    }
+
+    await store.transaction(async () => {
+      const config = await store.configuration();
+      const staged = {
+        configuration: async () => config, transaction: async operation => operation(),
+        save: async (kind, value) => { config[kind] = value; },
+      };
+      for (const row of records) {
+        const id = config.hosts.some(host => host.id === row?.id) ? row.id : undefined;
+        const saved = await saveEntity(staged, req.account, 'hosts', row, id);
+        if (!id && row.id) config.hosts.find(host => host.id === saved).id = row.id;
+      }
+      await store.save('hosts', config.hosts);
+    });
+    res.json({ ok: true, count: records.length });
+  });
+
+  // 新增一筆指定類型的設定。
+  app.post('/api/config/:kind', async (req, res) => {
+    const id = await saveEntity(store, req.account, req.params.kind, req.body);
+    res.status(201).json({ id });
+  });
+  // 更新指定 ID 的設定。
+  app.put('/api/config/:kind/:id', async (req, res) => {
+    const id = await saveEntity(store, req.account, req.params.kind, req.body, req.params.id);
+    res.json({ id });
+  });
+
+  // 依目標當時與目前的環境權限篩選執行結果。
+  function visibleRun(run, user, config) {
+    const results = run.results.filter(result => {
+      const currentHost = hostFor(config, run.target, config[run.target === 'host' ? 'hosts' : 'services']
+        .find(record => record.id === result.targetId));
+      return user.role === 'admin' || (currentHost && canView(user, result.env) && canView(user, currentHost.env));
+    });
+    if (!results.length && user.role !== 'admin') return null;
+    return { ...run, results, resultsCount: results.length };
+  }
+
+  // 列出使用者有權查看的執行紀錄摘要。
+  app.get('/api/runs', async (req, res) => {
+    const config = await store.configuration();
+    const runs = config.runs.slice().reverse().map(run => visibleRun(run, req.account, config)).filter(Boolean);
+    res.json(runs.map(({ results, ...summary }) => summary));
+  });
+
+  // 讀取單次執行的授權結果與明細。
+  app.get('/api/runs/:id', async (req, res) => {
+    const config = await store.configuration();
+    const data = config.runs.find(run => run.id === req.params.id);
+    const run = data && visibleRun(data, req.account, config);
+    if (!run) throw new InputError('找不到執行紀錄。', 404);
+    res.json(run);
+  });
+
+  // 透過寫入佇列更新指定的執行紀錄。
+  async function updateRun(id, change) {
+    return store.transaction(async () => {
+      const runs = await store.read('runs');
+      const run = runs.find(item => item.id === id);
+      if (!run) return;
+      change(run);
+      await store.save('runs', runs);
+    });
+  }
+
+  // 派送前重新驗證權限和設定，再分批執行並更新結果。
+  async function dispatch(id, userId, request, signature) {
+    try {
+      const config = await store.configuration();
+      const user = config.users.find(item => item.id === userId && item.active);
+      if (!user) throw new InputError('帳號已停用。', 403);
+      const selected = resolveRun(config, user, request);
+      if (signature !== runSignature(selected)) throw new InputError('目標或模板已有更新，請重新送出。', 409);
+      await updateRun(id, run => { run.status = 'running'; });
+      const { candidates, templates } = selected;
+      for (let offset = 0; offset < candidates.length; offset += batchLimit) {
+        const batch = candidates.slice(offset, offset + batchLimit);
+        await Promise.all(batch.map(async (candidate, index) => {
+          const steps = [];
+          for (const template of templates) {
+            const result = await executor(store, config, candidate, template);
+            steps.push({ ...result, name: template.name, version: template.version, elevated: template.elevated, checkedAt: new Date().toISOString() });
+          }
+          await updateRun(id, run => {
+            run.results[offset + index].steps = steps;
+            run.results[offset + index].status = steps.every(step => step.status === 'success') ? 'success' : 'attention';
+          });
+        }));
+      }
+      await updateRun(id, run => { run.status = 'completed'; run.finishedAt = new Date().toISOString(); });
+    } catch (error) {
+      await updateRun(id, run => {
+        run.status = 'failed';
+        run.message = error instanceof InputError ? error.message : '無法完成這次執行。';
+        run.finishedAt = new Date().toISOString();
+      });
+    }
+  }
+
+  // 記錄目標與模板版本，用來偵測排隊期間的變更。
+  function runSignature(selected) {
+    return JSON.stringify({
+      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env]),
+      templates: selected.templates.map(template => [template.id, template.version]),
+    });
+  }
+
+  // 驗證查詢目標，建立新的執行紀錄並加入佇列。
+  app.post('/api/runs', async (req, res) => {
+    if (pending.size >= 20) throw new InputError('查詢佇列已滿，請稍後再試。', 429);
+    const request = req.body || {};
+    const config = await store.configuration();
+    const selected = resolveRun(config, req.account, request);
+    const run = {
+      id: randomUUID(), target: selected.target, submittedBy: req.account.username, status: 'queued',
+      createdAt: new Date().toISOString(),
+      results: selected.candidates.map(({ record, host }) => ({
+        targetId: record.id, name: record.name, hostName: host.name, env: host.env, status: 'queued', steps: [],
+      })),
+    };
+    pending.set(run.id, true);
+    try {
+      await store.transaction(async () => store.save('runs', [...await store.read('runs'), run]));
+    } catch (error) {
+      pending.delete(run.id);
+      throw error;
+    }
+    const signature = runSignature(selected);
+    queue = queue.then(() => dispatch(run.id, req.account.id, request, signature))
+      .catch(error => console.error('執行紀錄寫入失敗', error.code || error.name))
+      .finally(() => pending.delete(run.id));
+    res.status(202).json({ id: run.id });
+  });
+
+  app.use('/api', (req, res) => res.status(404).json({ error: '找不到資料。' }));
+  app.use(express.static(publicPath));
+  app.get(/.*/, (req, res) => res.sendFile('index.html', { root: publicPath }));
+  // 統一回傳 API 錯誤，並將未預期的錯誤記入伺服器日誌。
+  app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    const status = error instanceof InputError ? error.status : [400, 413, 415].includes(error.status) ? error.status : 500;
+    if (status === 500) console.error('應用程式錯誤', error.code || error.name);
+    res.status(status).json({ error: status === 500 ? '伺服器暫時無法完成請求。'
+      : error instanceof InputError ? error.message : 'JSON 無效、資料過大或編碼不受支援。' });
+  });
+
+  return app;
+}
+
+// 標記前次中斷的執行紀錄，然後啟動網站。
+async function start() {
+  const store = createStore();
+  await store.transaction(async () => {
+    const runs = await store.read('runs');
+    const unfinished = runs.filter(run => ['queued', 'running'].includes(run.status));
+    if (!unfinished.length) return;
+    for (const run of unfinished) {
+      run.status = 'failed';
+      run.message = '執行因應用程式停止而中斷。';
+      run.finishedAt = new Date().toISOString();
+    }
+    await store.save('runs', runs);
+  });
+  const host = process.env.HOST || '127.0.0.1';
+  const port = Number(process.env.PORT || 3000);
+  createApp({ store }).listen(port, host, () => console.log('VM Overview http://' + host + ':' + port));
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await start();

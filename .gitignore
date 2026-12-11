@@ -1,0 +1,14 @@
+/node_modules/
+/data/
+/test-output/
+/coverage/
+/logs/
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.pem
+*.key
+.DS_Store
+/PROJECT_DESIGN.md

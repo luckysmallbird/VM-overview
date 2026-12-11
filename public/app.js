@@ -1,0 +1,397 @@
+import { html, button, select, names, editorFields, formValue, configureRoster } from './forms.js';
+
+const root = document.querySelector('#app');
+let config;
+let refreshTimer;
+const targets = { host: '主機', service: '服務' };
+const statusNames = {
+  queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
+  attention: '需留意', unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
+  configuration: '設定錯誤', command: '命令失敗', privilege: '提權失敗', parse: '解析失敗',
+  'output-limit': '輸出超過上限', error: '執行失敗',
+};
+// 將執行狀態轉成有中文標籤的樣式。
+const status = value => '<span class="pill status-' + html(value) + '">' + html(statusNames[value] || value) + '</span>';
+// 以繁體中文格式顯示時間，沒有資料時顯示破折號。
+const date = value => value ? new Date(value).toLocaleString('zh-TW') : '—';
+// 將路徑片段編碼成網頁內的導覽路徑。
+const path = (...parts) => '#/' + parts.map(encodeURIComponent).join('/');
+// 產生帶有連結和標籤的導覽元素。
+const anchor = (url, label, style = '') => '<a class="' + style + '" href="' + html(url) + '">' + html(label) + '</a>';
+// 產生外觀像按鈕的導覽連結。
+const action = (url, label) => anchor(url, label, 'btn btn-outline-secondary');
+// 判斷登入者是否為管理員。
+const admin = () => config.user.role === 'admin';
+// 判斷介面是否應顯示執行表單，實際授權由後端確認。
+const allowedToRun = () => config.user.role !== 'viewer';
+// 依服務的主機 ID 查找所在主機。
+const hostFor = service => config.hosts.find(host => host.id === service.hostId);
+// 依資料種類與 ID 取得指定項目。
+const byId = (kind, id) => config[kind]?.find(item => item.id === id);
+
+// 呼叫網站 API，解析 JSON 並將 HTTP 錯誤交給呼叫端。
+async function api(url, method = 'GET', body) {
+  const response = await fetch('/api/' + url, {
+    method,
+    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json', 'X-VM-Overview': '1' },
+    body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error || '無法完成請求。');
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+// 產生網站標誌與首頁連結。
+function brand() {
+  return '<a href="#/" class="brand"><span aria-hidden="true" class="brandmark">▦</span>VM Overview</a>';
+}
+
+// 更新表單的提示訊息，訊息為空時隱藏提示。
+function alert(container, message, warning = true) {
+  const element = container.querySelector('[data-alert]');
+  element.className = warning ? 'alert alert-danger' : 'alert';
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+const banner = '<div role="alert" data-alert hidden></div>';
+// 產生清單沒有資料時顯示的訊息。
+const blank = (notice, detail = '') => '<div class="empty"><strong>' + html(notice) + '</strong>' + (detail ? '<p>' + html(detail) + '</p>' : '') + '</div>';
+// 建立頁面標題與簡短說明。
+const pageTitle = (title, description) => '<h1 class="page-title">' + html(title) + '</h1><p class="page-intro">' + html(description) + '</p>';
+// 將頁面內容包在共用樣式的面板內。
+const panel = content => '<section class="panel panel-body">' + content + '</section>';
+// 將同一組操作按鈕或連結排在一起。
+const actionRow = content => '<div class="actions">' + content + '</div>';
+
+// 用欄名與列資料產生表格，清單為空時顯示提示。
+function table(headings, rows, notice = '目前沒有資料') {
+  if (!rows.length) return blank(notice);
+  return '<div class="table-responsive"><table class="table"><thead><tr>' +
+    headings.map(heading => '<th scope="col">' + html(heading) + '</th>').join('') +
+    '</tr></thead><tbody>' + rows.map(cells => '<tr>' + cells.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('') +
+    '</tbody></table></div>';
+}
+
+// 產生標示 DEV、NXT、PRD 等環境的標籤。
+function envBadge(env) {
+  return '<span class="pill env-' + html(env.toLowerCase()) + '">' + html(env) + '</span>';
+}
+
+// 建立共用側欄和內容區，並接上登出操作。
+function layout(page) {
+  const nav = [['', '總覽'], ['hosts', '主機'], ['services', '服務'], ['groups', '群組'], ['runs', '執行結果']];
+  if (admin()) nav.push(['manage', '管理']);
+  const links = nav.map(([key, label]) =>
+    '<a href="' + path(key) + '"' + (page === key ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
+  root.innerHTML = '<div class="layout"><aside class="sidebar">' + brand() +
+    '<nav class="navlinks" aria-label="主選單">' + links + '</nav><div class="account"><strong>' + html(config.user.username) +
+    '</strong><small>' + html(config.user.role) + '</small><button class="btn btn-outline-secondary" id="logout" type="button">登出</button>' +
+    '</div></aside><main id="content" class="content"></main></div>';
+  root.querySelector('#logout').addEventListener('click', async () => {
+    try {
+      await api('logout', 'POST');
+      config = null;
+      loginPage();
+    } catch (error) { window.alert(error.message); }
+  });
+  return root.querySelector('#content');
+}
+
+// 顯示登入表單並處理登入結果。
+function loginPage(message = '') {
+  root.innerHTML = '<main class="login-wrap"><section class="login-card panel panel-body">' + brand() +
+    '<h1>登入</h1><p class="muted">使用帳號查看主機與服務。</p>' + banner +
+    '<form id="login"><label class="field"><span>帳號</span><input class="form-control" name="username" autocomplete="username" required></label>' +
+    '<label class="field"><span>密碼</span><input class="form-control" name="password" type="password" autocomplete="current-password" required></label>' +
+    button('登入') + '</form></section></main>';
+  alert(root, message);
+  root.querySelector('#login').addEventListener('submit', async event => {
+    event.preventDefault();
+    const submit = event.submitter;
+    submit.disabled = true;
+    try {
+      await api('login', 'POST', formValue(event.currentTarget));
+      config = await api('config');
+      if (location.hash !== '#/') location.hash = '#/';
+      else await render();
+    } catch (error) { alert(root, error.message); }
+    finally { submit.disabled = false; }
+  });
+}
+
+// 用已載入的設定呈現主機與服務部署關係。
+function overview(main) {
+  main.innerHTML = pageTitle('主機與服務總覽', '在同一頁查看各環境的主機與服務部署關係。') +
+    '<section class="panel"><header class="panel-body tool-row"><div class="inline-count"><span><strong>' + config.hosts.length +
+    '</strong> 台主機</span><span><strong>' + config.services.length + '</strong> 項服務</span></div>' +
+    '<input aria-label="搜尋主機或服務" id="search" class="search form-control" type="search" placeholder="搜尋主機、環境或服務"></header><div id="overview-table"></div></section>';
+  const search = main.querySelector('#search');
+  const listing = main.querySelector('#overview-table');
+  // 依搜尋條件重新顯示主機與服務對照表。
+  function draw() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const rows = [];
+    for (const host of config.hosts) {
+      const services = config.services.filter(service => service.hostId === host.id);
+      const terms = [host.name, host.env, ...services.map(service => service.name)];
+      if (!terms.some(term => term.toLocaleLowerCase().includes(query))) continue;
+      const labels = services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('');
+      rows.push([anchor(path('hosts', host.id), host.name), envBadge(host.env), '<div class="pills">' + (labels || '—') + '</div>']);
+    }
+    listing.innerHTML = rows.length ? table(['主機', '環境', '部署的服務'], rows)
+      : blank(query ? '找不到符合的主機或服務' : '目前沒有可查看的主機', admin() && !query ? '可從管理頁新增憑證、主機與服務。' : '');
+  }
+  draw();
+  search.addEventListener('input', draw);
+}
+
+// 處理表單送出、避免重複點擊，並顯示錯誤訊息。
+function attachSubmit(form, handler) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const submit = event.submitter;
+    if (submit) submit.disabled = true;
+    alert(form, '');
+    try { await handler(formValue(form)); }
+    catch (error) { alert(form, error.message); }
+    finally { if (submit) submit.disabled = false; }
+  });
+}
+
+// 建立手動查詢表單，讓使用者選擇目標與命令。
+function runForm(container, target, record) {
+  if (!allowedToRun()) return;
+  const key = target === 'host' ? 'hosts' : 'services';
+  const groups = config.groups.filter(group => group.target === target);
+  const choices = record ? [[record.id, record.name]] : config[key].map(item =>
+    [item.id, item.name + ' · ' + (target === 'host' ? item.env : hostFor(item)?.name)]);
+  const presets = config.templates.filter(item => item.target === target && item.published !== false)
+    .map(item => ['template:' + item.id, item.name + (item.elevated ? '（sudo）' : '')]);
+  for (const suite of config.suites.filter(item => item.target === target)) presets.push(['suite:' + suite.id, suite.name + '（命令群）']);
+  if (!choices.length || !presets.length) return;
+  container.insertAdjacentHTML('beforeend', panel(
+    '<h2 class="panel-title">' + (target === 'host' ? '查詢主機' : '檢查服務') + '</h2><form id="run-form">' + banner +
+    '<div class="form-grid form-actions">' + select('selection', '執行目標', [
+      ...choices.map(([id, name]) => ['single:' + id, name]),
+      ...(!record ? groups.map(group => ['group:' + group.id, group.name + '（群組）']) : []),
+    ], record ? 'single:' + record.id : '', false) +
+    select('preset', '命令模板或命令群', presets, presets.length === 1 ? presets[0][0] : '') +
+    '</div><div class="form-actions">' + button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
+  attachSubmit(container.querySelector('#run-form'), async data => {
+    // 拆開選項中的類型與 ID。
+    const split = value => [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
+    const [selection, id] = split(data.selection);
+    const [preset, command] = split(data.preset);
+    const response = await api('runs', 'POST', {
+      target, ...(selection === 'group' ? { groupId: id } : { ids: [id] }),
+      ...(preset === 'suite' ? { suiteId: command } : { templateId: command }),
+    });
+    location.hash = path('runs', response.id);
+  });
+}
+
+// 顯示主機或服務清單，指定 ID 時切換至明細。
+function inventory(main, key, id) {
+  const target = key === 'hosts' ? 'host' : 'service';
+  if (id) {
+    const record = byId(key, id);
+    if (!record) return missing(main);
+    const host = target === 'host' ? record : hostFor(record);
+    const services = target === 'host' ? config.services.filter(service => service.hostId === id) : [];
+    const details = '<dl class="facts"><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
+      (target === 'host' ? '<dt>部署的服務</dt><dd class="pills">' +
+        (services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('') || '—') + '</dd>'
+        : '<dt>所在主機</dt><dd>' + anchor(path('hosts', host.id), host.name) + '</dd>') + '</dl>';
+    main.innerHTML = pageTitle(record.name, targets[target] + '明細') + panel(details +
+      actionRow(action(path(key), '回到清單') + (admin() ? action(path('manage', key, id), '編輯設定') : '')));
+    runForm(main, target, record);
+    return;
+  }
+  main.innerHTML = pageTitle(target === 'host' ? '主機清單' : '服務清單', '瀏覽詳細資料，或選擇單一目標及群組執行。') +
+    '<section class="panel">' + (target === 'host'
+      ? table(['主機', '環境', '服務數'], config.hosts.map(host => [anchor(path(key, host.id), host.name), envBadge(host.env),
+        String(config.services.filter(service => service.hostId === host.id).length)]))
+      : table(['服務', '所在主機', '環境'], config.services.map(service => {
+        const host = hostFor(service);
+        return [anchor(path(key, service.id), service.name), anchor(path('hosts', host.id), host.name), envBadge(host.env)];
+      }))) + '</section>';
+  runForm(main, target);
+}
+
+// 顯示查無資料的提示及返回首頁的連結。
+function missing(main) {
+  main.innerHTML = pageTitle('找不到資料', '這筆資料可能已變更，或目前帳號沒有查看權限。') + action(path(''), '回到首頁');
+}
+
+// 顯示主機群組與服務群組，或開啟指定群組的編輯表單。
+function groupPage(main, target, id) {
+  if (target && id) {
+    if (!allowedToRun() || !targets[target]) return missing(main);
+    return renderEditor(main, 'groups', id, target, path('groups'));
+  }
+  main.innerHTML = pageTitle('群組', '儲存常用的主機或服務組合。');
+  for (const type of Object.keys(targets)) {
+    const items = config.groups.filter(group => group.target === type);
+    main.insertAdjacentHTML('beforeend', '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' +
+      targets[type] + '群組</h2>' + (allowedToRun() ? action(path('groups', type, 'new'), '新增群組') : '') + '</header>' +
+      table(['名稱', '成員', '操作'], items.map(group => [html(group.name), html(group.members.map(id =>
+        byId(type === 'host' ? 'hosts' : 'services', id)?.name || '—').join('、')),
+      (admin() || group.owner === config.user.id) ? action(path('groups', type, group.id), '編輯') : '—'])) + '</section>');
+  }
+}
+
+// 顯示設定表單，處理儲存以及模板解析預覽。
+function renderEditor(main, kind, id, target, back) {
+  const item = id === 'new' ? {} : byId(kind, id);
+  if (!item || (kind === 'groups' && id !== 'new' && !admin() && item.owner !== config.user.id)) return missing(main);
+  main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (kind === 'groups' ? targets[target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
+    panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
+      '</div><div class="form-actions actions">' + button('儲存') + action(back, '返回') + '</div></form>');
+  const form = main.querySelector('#editor');
+  configureRoster(form);
+  if (kind === 'credentials') {
+    const type = form.elements.kind;
+    const keyField = form.querySelector('[data-secret="privateKey"]');
+    const passwordField = form.querySelector('[data-secret="password"]');
+    // 依憑證類型切換密碼或私鑰欄位。
+    function updateFields() {
+      const usesKey = type.value === 'privateKey';
+      keyField.hidden = !usesKey;
+      passwordField.hidden = usesKey;
+      for (const field of keyField.querySelectorAll('input, textarea')) field.disabled = !usesKey;
+      passwordField.querySelector('input').disabled = usesKey;
+    }
+    if (item.id) type.querySelectorAll('option').forEach(choice => { choice.disabled = choice.value !== item.kind; });
+    type.addEventListener('change', updateFields);
+    updateFields();
+  }
+  form.querySelector('[data-preview]')?.addEventListener('click', async () => {
+    const { parser, selector, sample } = formValue(form);
+    const result = form.querySelector('[data-preview-result]');
+    result.hidden = false;
+    try {
+      const preview = await api('preview', 'POST', { parser, selector, sample });
+      result.textContent = typeof preview.value === 'string' ? preview.value : JSON.stringify(preview.value, null, 2);
+    } catch (error) { result.textContent = error.message; }
+  });
+  attachSubmit(form, async data => {
+    delete data.sample;
+    await api('config/' + kind + (id === 'new' ? '' : '/' + encodeURIComponent(id)), id === 'new' ? 'POST' : 'PUT', data);
+    config = await api('config');
+    location.hash = back;
+  });
+}
+
+// 顯示各種管理設定及主機 JSON 匯入、匯出操作。
+function management(main, kind, id, type) {
+  if (!admin()) return missing(main);
+  const sections = ['hosts', 'services', 'jumps', 'credentials', 'templates', 'suites', 'users'];
+  const section = kind || 'hosts';
+  if (!sections.includes(section)) return missing(main);
+  const targeted = ['templates', 'suites'].includes(section);
+  if (id) return renderEditor(main, section, id, type, path('manage', section));
+  const detailLabel = targeted ? '目標類型' : section === 'users' ? '角色' : section === 'hosts' ? '環境'
+    : section === 'services' ? '所在主機' : section === 'credentials' ? '憑證類型' : '位址';
+  const rows = config[section].map(item => {
+    const detail = targeted ? targets[item.target] : item.role || item.env ||
+      (section === 'services' ? hostFor(item)?.name : item.kind || item.host);
+    return [html(item.name || item.username), html(detail || '—'), action(path('manage', section, item.id), '編輯')];
+  });
+  const navigation = sections.map(key => action(path('manage', key), names[key])).join('');
+  const additions = targeted ? Object.keys(targets).map(target =>
+    action(path('manage', section, 'new', target), '新增' + targets[target] + names[section])).join('')
+    : action(path('manage', section, 'new'), '新增' + names[section]);
+  main.innerHTML = pageTitle('設定管理', '維護部署資料、命令與帳號權限。') + '<nav class="secondary-nav">' + navigation + '</nav>' +
+    '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</header>' +
+    table(['名稱', detailLabel, '操作'], rows) + '</section>';
+  if (section !== 'hosts') return;
+  main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">新增環境</h2><form id="environment" class="form-actions">' + banner +
+    '<label class="field"><span>環境名稱</span><input class="form-control" name="name" required></label><div class="form-actions">' +
+    button('新增環境') + '</div></form>') + panel('<h2 class="panel-title">主機 JSON</h2><form id="import" class="form-actions">' + banner +
+    '<label class="field"><span>選擇設定檔</span><input class="form-control" type="file" name="file" accept=".json,application/json" required></label><div class="form-actions actions">' +
+    button('匯入') + anchor('/api/hosts/export', '匯出主機 JSON', 'btn btn-outline-secondary') + '</div></form>'));
+  attachSubmit(main.querySelector('#environment'), async data => {
+    await api('environments', 'PUT', data);
+    config = await api('config');
+    alert(main.querySelector('#environment'), '已新增環境。', false);
+    main.querySelector('#environment').reset();
+  });
+  attachSubmit(main.querySelector('#import'), async data => {
+    const records = JSON.parse(await data.file.text());
+    await api('hosts/import', 'POST', records);
+    config = await api('config');
+    management(main, 'hosts');
+    alert(main.querySelector('#import'), '已匯入主機設定。', false);
+  });
+}
+
+// 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
+function stepDetails(step) {
+  const result = step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
+  const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>退出碼 ' + html(step.exitCode) +
+    '</p><pre>stdout\n' + html(step.stdout) + '\n\nstderr\n' + html(step.stderr) + '</pre></details>' : '';
+  return '<div class="step"><div class="step-title"><strong>' + html(step.name) + '</strong>' + status(step.status) +
+    '<small class="muted">' + html(date(step.checkedAt)) + '</small></div>' +
+    (step.message ? '<p>' + html(step.message) + '</p>' : '') + result + output + '</div>';
+}
+
+// 顯示執行摘要或明細，並更新尚未完成的結果。
+async function results(main, id) {
+  if (!id) {
+    const data = await api('runs');
+    main.innerHTML = pageTitle('執行結果', '查看已提交的主機與服務檢查。') + '<section class="panel">' +
+      table(['時間', '目標', '提出者', '狀態'], data.map(run => [
+        anchor(path('runs', run.id), date(run.createdAt)), html(targets[run.target] + ' · ' + run.resultsCount),
+        html(run.submittedBy), status(run.status),
+      ])) + '</section>';
+    return;
+  }
+  const run = await api('runs/' + encodeURIComponent(id));
+  if (location.hash !== path('runs', id)) return;
+  main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
+    panel(actionRow(status(run.status) + action(path('runs'), '回到紀錄')) + (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
+    run.results.map(result => panel('<div class="tool-row"><h2 class="panel-title">' + html(result.name) +
+      (run.target === 'service' ? ' · ' + html(result.hostName) : '') + '</h2>' + actionRow(envBadge(result.env) + status(result.status)) +
+      '</div><div class="steps">' + result.steps.map(stepDetails).join('') + '</div>')).join('');
+  if (['queued', 'running'].includes(run.status)) {
+    refreshTimer = setTimeout(() => {
+      if (location.hash === path('runs', id)) void results(main, id).catch(showError);
+    }, 1500);
+  }
+}
+
+// 顯示載入錯誤，登入失效時切換回登入頁。
+function showError(error) {
+  if (error.status === 401) {
+    config = null;
+    loginPage(error.message);
+    return;
+  }
+  const main = root.querySelector('#content') || root;
+  main.innerHTML = pageTitle('無法載入', error.message) + action(path(''), '回到首頁');
+}
+
+// 依網址中的路徑切換頁面，並清除前一頁的更新計時。
+async function render() {
+  clearTimeout(refreshTimer);
+  if (!config) return loginPage();
+  const [page = '', one, two, three] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  const main = layout(page);
+  if (page === '') overview(main);
+  else if (page === 'hosts' || page === 'services') inventory(main, page, one);
+  else if (page === 'groups') groupPage(main, one, two);
+  else if (page === 'manage') management(main, one, two, three);
+  else if (page === 'runs') await results(main, one);
+  else missing(main);
+}
+
+window.addEventListener('hashchange', () => void render().catch(showError));
+api('config').then(data => { config = data; return render(); }).catch(error => {
+  if (error.status === 401) loginPage();
+  else showError(error);
+});
