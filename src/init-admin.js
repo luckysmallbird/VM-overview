@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { createStore, hashPassword } from './store.js';
+import { createStore, hashPassword, hasValidPasswordLength, minPasswordLength, maxPasswordLength } from './store.js';
 import { randomUUID } from 'node:crypto';
 
 // 讀取帳號參數及標準輸入的密碼，以建立第一個管理員。
@@ -9,8 +9,8 @@ for await (const chunk of process.stdin) password += chunk;
 password = password.replace(/\r?\n$/, '');
 
 try {
-  if (!/^[a-z0-9_.-]{1,64}$/i.test(username || '') || password.length < 12 || password.length > 256) {
-    throw new Error('請提供有效帳號，並從標準輸入傳入 12 至 256 字元的密碼。');
+  if (!/^[a-z0-9_.-]{1,64}$/i.test(username || '') || !hasValidPasswordLength(password)) {
+    throw new Error(`請提供有效帳號，並從標準輸入傳入 ${minPasswordLength} 至 ${maxPasswordLength} 字元的密碼。`);
   }
   const store = createStore();
   await store.transaction(async () => {

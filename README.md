@@ -14,7 +14,7 @@ openssl rand -hex 32
 
 將產生的 64 位十六進位金鑰填入 `.env` 的 `CREDENTIAL_KEY`。既有憑證需要原金鑰解密。
 
-用 Bash 建立第一個管理員。密碼至少 12 字元，經標準輸入交給初始化程式。
+用 Bash 建立第一個管理員。密碼須為 6 至 256 字元，經標準輸入交給初始化程式。
 
 ```bash
 read -r -s -p '管理員密碼：' vm_admin_password
@@ -24,7 +24,7 @@ unset vm_admin_password
 npm start
 ```
 
-開啟 `http://127.0.0.1:3000`，使用剛建立的帳號登入。預設只在本機位址監聽。透過 HTTPS 提供時，將 `COOKIE_SECURE` 設為 `true`。
+開啟 `http://127.0.0.1:35800`，使用剛建立的帳號登入。預設只在本機位址監聽。若既有的 `.env` 設了其他埠號，請把 `PORT` 更新為 `35800`。透過 HTTPS 提供時，將 `COOKIE_SECURE` 設為 `true`。
 
 ## 設定主機及服務
 

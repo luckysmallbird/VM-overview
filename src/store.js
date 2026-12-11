@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 
 const derive = promisify(scrypt);
 export const environments = ['DEV', 'NXT', 'PRD'];
+export const minPasswordLength = 6;
+export const maxPasswordLength = 256;
 
 const initial = {
   environments,
@@ -87,6 +89,11 @@ export function createStore(directory = process.env.DATA_DIR || './data', secret
   }
 
   return { read, save, transaction, configuration, encrypt, decrypt };
+}
+
+// 確認新增或更新的登入密碼符合長度限制。
+export function hasValidPasswordLength(password) {
+  return typeof password === 'string' && password.length >= minPasswordLength && password.length <= maxPasswordLength;
 }
 
 // 使用隨機鹽值與 scrypt 產生登入密碼的雜湊。

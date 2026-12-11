@@ -18,9 +18,10 @@ export function select(name, label, values, current = '', optional = false) {
 }
 
 // 產生帶有標籤的單行輸入欄位。
-function input(name, label, value = '', type = 'text', required = true) {
+function input(name, label, value = '', type = 'text', required = true, minLength = 0) {
   return '<label class="field"><span>' + html(label) + '</span><input class="form-control" type="' + type +
-    '" name="' + name + '" value="' + html(value) + '"' + (required ? ' required' : '') + '></label>';
+    '" name="' + name + '" value="' + html(value) + '"' + (required ? ' required' : '') +
+    (minLength ? ' minlength="' + minLength + '"' : '') + '></label>';
 }
 
 // 產生帶有標籤的多行文字欄位。
@@ -133,7 +134,7 @@ export function editorFields(config, kind, item, target) {
     case 'users':
       return input('username', '登入帳號', item.username) +
         select('role', '角色', [['admin', 'admin'], ['dev', 'dev'], ['viewer', 'viewer']], item.role ?? 'viewer') +
-        input('password', item.id ? '新密碼（留空保留）' : '密碼（至少 12 字元）', '', 'password', !item.id) +
+        input('password', item.id ? '新密碼（至少 6 字元，留空保留）' : '密碼（至少 6 字元）', '', 'password', !item.id, 6) +
         checkbox('active', '啟用帳號', item.active ?? true) + checkbox('elevated', '授權 DEV 提權', item.elevated) +
         roster('envs', 'viewer 授權環境', envs, item.envs);
     default:

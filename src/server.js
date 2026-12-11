@@ -3,7 +3,7 @@ import express from 'express';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { createStore, InputError, verifyPassword } from './store.js';
+import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
 import { canView, hostFor, resolveRun, saveEntity, visibleConfiguration } from './config.js';
 import { execute, parseOutput } from './execute.js';
 
@@ -49,7 +49,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     rate.count += 1;
     attempts.set(req.ip, rate);
     const { username, password } = req.body || {};
-    if (typeof username !== 'string' || typeof password !== 'string' || username.length > 64 || password.length > 256) {
+    if (typeof username !== 'string' || typeof password !== 'string' || username.length > 64 || password.length > maxPasswordLength) {
       throw new InputError('帳號或密碼不正確。', 401);
     }
     const user = (await store.read('users')).find(item => item.username === username && item.active);
@@ -296,7 +296,7 @@ async function start() {
     await store.save('runs', runs);
   });
   const host = process.env.HOST || '127.0.0.1';
-  const port = Number(process.env.PORT || 3000);
+  const port = Number(process.env.PORT || 35800);
   createApp({ store }).listen(port, host, () => console.log('VM Overview http://' + host + ':' + port));
 }
 

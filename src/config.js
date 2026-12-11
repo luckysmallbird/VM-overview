@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { InputError, hashPassword } from './store.js';
+import { InputError, hashPassword, hasValidPasswordLength, minPasswordLength, maxPasswordLength } from './store.js';
 
 export const entities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites', 'users'];
 // 依 ID 找出對應的資料。
@@ -189,8 +189,8 @@ export async function saveEntity(store, user, kind, input, id) {
         record.elevated = record.role === 'dev' && input.elevated === true;
         if (id === user.id && (!record.active || record.role !== 'admin')) throw new InputError('請由另一位管理員變更自己的權限。');
         if (input.password) {
-          if (typeof input.password !== 'string' || input.password.length < 12 || input.password.length > 256) {
-            throw new InputError('密碼須為 12 至 256 字元。');
+          if (!hasValidPasswordLength(input.password)) {
+            throw new InputError(`密碼須為 ${minPasswordLength} 至 ${maxPasswordLength} 字元。`);
           }
           record.passwordHash = await hashPassword(input.password);
         } else if (old) record.passwordHash = old.passwordHash;
