@@ -48,8 +48,8 @@ export function visibleConfiguration(config, user) {
 
   if (admin) {
     visible.jumps = config.jumps;
-    visible.credentials = config.credentials.map(({ id, name, kind }) =>
-      ({ id, name, kind, references: credentialReferences(config, id) }));
+    visible.credentials = config.credentials.map(({ id, name, kind, createdAt }) =>
+      ({ id, name, kind, createdAt, references: credentialReferences(config, id) }));
     visible.users = config.users.map(({ id, username, role, envs, active, elevated }) =>
       ({ id, username, role, envs, active, elevated }));
   }
@@ -182,6 +182,7 @@ export async function saveEntity(store, user, kind, input, id) {
       case 'credentials': {
         record.kind = choice(input.kind, ['password', 'privateKey', 'sudo'], '憑證類型');
         if (old && old.kind !== record.kind) throw new InputError('請新增一筆憑證以使用不同類型。');
+        record.createdAt = old ? old.createdAt : new Date().toISOString();
         const secret = typeof input.secret === 'string' ? input.secret : '';
         if (secret.length > 32000) throw new InputError('憑證過長。');
         if (record.kind === 'sudo' && /[\r\n]/.test(secret)) throw new InputError('提權密碼不可包含換行。');
@@ -246,7 +247,7 @@ export async function saveEntity(store, user, kind, input, id) {
 
     const next = old ? rows.map(row => row.id === record.id ? record : row) : [...rows, record];
     await store.save(kind, next);
-    return record.id;
+    return { id: record.id, createdAt: record.createdAt };
   });
 }
 

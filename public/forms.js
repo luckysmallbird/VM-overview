@@ -86,10 +86,26 @@ export const names = {
   templates: '命令模板', users: '使用者',
 };
 
-// 依登入方式建立選項，並在名稱後標示密碼或私鑰。
+// 依登入方式建立選項，名稱已表明是登入密碼時直接顯示全名。
 export function sshOptions(credentials, method) {
   const label = method === 'password' ? '密碼' : '私鑰';
-  return credentials.filter(item => item.kind === method).map(item => [item.id, item.name + '（' + label + '）']);
+  return credentials.filter(item => item.kind === method).map(item => [
+    item.id, method === 'password' && item.name.endsWith('登入密碼') ? item.name : item.name + '（' + label + '）',
+  ]);
+}
+
+// 以主機名稱和 SSH 帳號帶入登入密碼的預設名稱。
+export function sshCredentialName(hostName, username, method) {
+  const host = hostName.trim();
+  if (method !== 'password') return host;
+  const account = username.trim();
+  if (!host && !account) return '';
+  const suffix = '登入密碼';
+  const available = 100 - suffix.length - 1;
+  const accountLimit = host ? Math.max(Math.floor(available / 2), available - host.length - 1) : available;
+  const accountPart = account.slice(0, accountLimit).trimEnd();
+  const hostLimit = available - (accountPart ? accountPart.length + 1 : 0);
+  return [host.slice(0, hostLimit).trimEnd(), accountPart, suffix].filter(Boolean).join(' ');
 }
 
 // 顯示登入方式、已儲存的資料，以及可在同一頁新增的欄位。

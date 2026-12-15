@@ -1,4 +1,5 @@
-import { html, button, select, option, options, names, credentialKinds, sshOptions, editorFields, formValue, configureRoster } from './forms.js';
+import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName,
+  editorFields, formValue, configureRoster } from './forms.js';
 
 const root = document.querySelector('#app');
 let config;
@@ -267,7 +268,15 @@ function configureSshLogin(form, credentialForm) {
   const key = fields.querySelector('[data-ssh-key]');
   const selections = new Map([[method.value, selection.value]]);
   const credentials = config.credentials;
+  let suggestedName = '';
   method.options[0].disabled = true;
+
+  // 只更新自動帶入的名稱，保留使用者自己輸入的內容。
+  function updateSuggestedName() {
+    const previous = suggestedName;
+    suggestedName = sshCredentialName(form.elements.name.value, form.elements.username.value, method.value);
+    if (name.value === previous) name.value = suggestedName;
+  }
 
   // 依目前方式更新下拉選項，以及新增區塊裡可用的欄位。
   function updateFields() {
@@ -291,7 +300,9 @@ function configureSshLogin(form, credentialForm) {
     add.setAttribute('aria-expanded', String(open));
     alert(fields, '');
     if (open) {
-      name.value = form.elements.name.value.trim();
+      suggestedName = '';
+      name.value = '';
+      updateSuggestedName();
       feedback.hidden = true;
       name.focus();
     } else {
@@ -301,10 +312,18 @@ function configureSshLogin(form, credentialForm) {
 
   add.addEventListener('click', () => showFields(true));
   cancel.addEventListener('click', () => { showFields(false); add.focus(); });
+  form.addEventListener('input', event => {
+    if (!fields.hidden && (event.target === form.elements.name || event.target === form.elements.username)) {
+      updateSuggestedName();
+    }
+  });
   method.addEventListener('change', () => {
     const draftName = name.value;
     credentialForm.reset();
-    if (!fields.hidden) name.value = draftName;
+    if (!fields.hidden) {
+      name.value = draftName;
+      updateSuggestedName();
+    }
     feedback.hidden = true;
     alert(fields, '');
     updateFields();
@@ -325,8 +344,8 @@ function configureSshLogin(form, credentialForm) {
     let saved = false;
     alert(fields, '');
     try {
-      const { id } = await api('config/credentials', 'POST', { ...data, kind });
-      const record = { id, name: data.name.trim(), kind };
+      const { id, createdAt } = await api('config/credentials', 'POST', { ...data, kind });
+      const record = { id, name: data.name.trim(), kind, createdAt };
       credentials.push(record);
       if (config?.credentials && config.credentials !== credentials) config.credentials.push(record);
       selections.set(kind, id);
@@ -550,13 +569,16 @@ function credentialManagement(main) {
     const remove = references.length ? '<span class="muted">使用中</span>'
       : '<button type="button" class="btn btn-outline-secondary" data-delete-credential="' + html(credential.id) +
         '" aria-label="' + html('刪除 ' + credential.name) + '">刪除</button>';
-    return [html(credential.name), html(credentialKinds[credential.kind]),
-      usage || '<span class="muted">尚未使用</span>', actionRow(action(path('manage', 'credentials', credential.id), '編輯') + remove)];
+    const created = credential.createdAt
+      ? '<time datetime="' + html(credential.createdAt) + '">' + html(date(credential.createdAt)) + '</time>'
+      : '<span class="muted">未記錄</span>';
+    return [html(credential.name), html(credentialKinds[credential.kind]), usage || '<span class="muted">尚未使用</span>',
+      created, actionRow(action(path('manage', 'credentials', credential.id), '編輯') + remove)];
   });
   main.insertAdjacentHTML('beforeend', '<section class="panel" id="credential-management">' +
     '<header class="panel-body"><div class="tool-row"><h2 class="panel-title">共用登入資料</h2>' +
     action(path('manage', 'credentials', 'new'), '新增登入資料') + '</div>' + banner + '</header>' +
-    table(['名稱', '類型', '使用位置與 SSH 帳號', '操作'], rows) + '</section>');
+    table(['名稱', '類型', '使用位置與 SSH 帳號', '建立時間', '操作'], rows) + '</section>');
   const panel = main.querySelector('#credential-management');
   panel.addEventListener('click', async event => {
     const control = event.target.closest('[data-delete-credential]');

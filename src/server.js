@@ -155,7 +155,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       };
       for (const row of records) {
         const id = config.hosts.some(host => host.id === row?.id) ? row.id : undefined;
-        const saved = await saveEntity(staged, req.account, 'hosts', row, id);
+        const { id: saved } = await saveEntity(staged, req.account, 'hosts', row, id);
         if (!id && row.id) config.hosts.find(host => host.id === saved).id = row.id;
       }
       await store.save('hosts', config.hosts);
@@ -165,13 +165,13 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
 
   // 新增一筆指定類型的設定。
   app.post('/api/config/:kind', async (req, res) => {
-    const id = await saveEntity(store, req.account, req.params.kind, req.body);
-    res.status(201).json({ id });
+    const saved = await saveEntity(store, req.account, req.params.kind, req.body);
+    res.status(201).json(saved);
   });
   // 更新指定 ID 的設定。
   app.put('/api/config/:kind/:id', async (req, res) => {
-    const id = await saveEntity(store, req.account, req.params.kind, req.body, req.params.id);
-    res.json({ id });
+    const saved = await saveEntity(store, req.account, req.params.kind, req.body, req.params.id);
+    res.json(saved);
   });
 
   // 刪除未被主機或跳板使用的登入資料。
