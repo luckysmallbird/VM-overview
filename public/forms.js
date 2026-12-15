@@ -80,10 +80,38 @@ export function formValue(form) {
 const listed = values => values.map(item => [item.id, item.name || item.username]);
 // 用相同文字作為選項值和標籤。
 const values = choices => choices.map(choice => [choice, choice]);
+export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼' };
 export const names = {
-  hosts: '主機', services: '服務', jumps: '跳板', credentials: '憑證', groups: '群組', suites: '命令群',
+  hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料', groups: '群組', suites: '命令群',
   templates: '命令模板', users: '使用者',
 };
+
+// 依登入方式建立選項，並在名稱後標示密碼或私鑰。
+export function sshOptions(credentials, method) {
+  const label = method === 'password' ? '密碼' : '私鑰';
+  return credentials.filter(item => item.kind === method).map(item => [item.id, item.name + '（' + label + '）']);
+}
+
+// 顯示登入方式、已儲存的資料，以及可在同一頁新增的欄位。
+function sshLogin(credentials, credentialId) {
+  const method = credentials.find(item => item.id === credentialId)?.kind || 'password';
+  return '<div class="full settings-section"><div class="form-grid">' +
+    select('sshMethod', 'SSH 登入方式', [['password', '密碼'], ['privateKey', '私鑰']], method) +
+    select('credentialId', 'SSH 登入資料', sshOptions(credentials, method), credentialId) +
+    '<div class="full actions"><button type="button" class="btn btn-outline-secondary" data-add-ssh aria-controls="new-ssh-fields" aria-expanded="false">新增 SSH 登入資料</button>' +
+    '<span class="muted" data-ssh-empty>尚無此類登入資料。</span></div>' +
+    '<p class="full muted ssh-feedback" role="status" data-ssh-feedback hidden></p>' +
+    '<fieldset class="full form-grid settings-section" id="new-ssh-fields" data-ssh-fields hidden disabled>' +
+    '<legend>新增 SSH 登入資料</legend><div class="full" role="alert" data-alert hidden></div>' +
+    '<label class="field full"><span>資料名稱</span><input class="form-control" name="name" form="ssh-credential-form" required></label>' +
+    '<label class="field full" data-ssh-password><span>SSH 登入密碼</span>' +
+    '<input class="form-control" name="secret" type="password" form="ssh-credential-form" autocomplete="new-password" required></label>' +
+    '<div class="full form-grid" data-ssh-key hidden>' +
+    '<label class="field full"><span>SSH 私鑰</span><textarea class="form-control" name="secret" form="ssh-credential-form" rows="4" required disabled></textarea></label>' +
+    '<label class="field"><span>私鑰密語（選填）</span><input class="form-control" name="passphrase" type="password" form="ssh-credential-form" autocomplete="new-password" disabled></label></div>' +
+    '<div class="full actions"><button class="btn btn-primary" type="submit" form="ssh-credential-form">儲存並選用</button>' +
+    '<button class="btn btn-outline-secondary" type="button" data-cancel-ssh>取消</button></div></fieldset></div></div>';
+}
 
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
@@ -93,20 +121,22 @@ export function editorFields(config, kind, item, target) {
   switch (kind) {
     case 'hosts':
     case 'jumps': {
-      const base = main + input('host', '位址', item.host) + input('port', 'SSH 埠', item.port ?? 22, 'number') +
+      const base = main + (kind === 'hosts' ? select('env', '環境', envs, item.env) : '') +
+        input('host', '位址', item.host) + input('port', 'SSH 埠', item.port ?? 22, 'number') +
         input('username', 'SSH 登入帳號', item.username) + input('fingerprint', 'SSH SHA256 主機指紋', item.fingerprint) +
-        select('credentialId', 'SSH 憑證', listed(config.credentials.filter(row => row.kind !== 'sudo')), item.credentialId);
+        sshLogin(config.credentials, item.credentialId);
       if (kind === 'jumps') return base;
-      return base + select('env', '環境', envs, item.env) + checkbox('sudo', '允許 sudo', item.sudo) +
-        select('sudoCredentialId', 'sudo 憑證（免密碼時可留空）', listed(config.credentials.filter(row => row.kind === 'sudo')), item.sudoCredentialId, true) +
-        roster('jumps', '跳板順序', listed(config.jumps), item.jumps);
+      return base + '<details class="full settings-section"><summary>進階連線設定</summary><div class="form-grid settings-body">' +
+        roster('jumps', '跳板順序', listed(config.jumps), item.jumps) + checkbox('sudo', '允許 sudo 提權', item.sudo) +
+        select('sudoCredentialId', 'sudo 提權密碼（免密碼可留空）', listed(config.credentials.filter(row => row.kind === 'sudo')), item.sudoCredentialId, true) +
+        '</div></details>';
     }
     case 'services':
       return main + select('hostId', '所在主機', config.hosts.map(host => [host.id, host.name + ' · ' + host.env]), item.hostId) +
         select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查']], item.check ?? 'systemd') +
         input('address', 'systemd 單元名稱或 HTTP(S) 網址', item.address);
     case 'credentials':
-      return main + select('kind', '類型', [['password', 'SSH 密碼'], ['privateKey', 'SSH 私鑰'], ['sudo', 'sudo 密碼']], item.kind ?? 'password') +
+      return main + select('kind', '類型', Object.entries(credentialKinds), item.kind ?? 'password') +
         '<div class="field full" data-secret="password">' + input('secret', item.id ? '新密碼（留空保留）' : '密碼', '', 'password', !item.id) + '</div>' +
         '<div class="field full" data-secret="privateKey">' + textarea('secret', item.id ? '新私鑰（留空保留）' : '私鑰', '', !item.id) +
         input('passphrase', '私鑰密語（選填）', '', 'password', false) + '</div>';

@@ -1,9 +1,14 @@
-import { html, button, select, names, editorFields, formValue, configureRoster } from './forms.js';
+import { html, button, select, option, options, names, credentialKinds, sshOptions, editorFields, formValue, configureRoster } from './forms.js';
 
 const root = document.querySelector('#app');
 let config;
 let refreshTimer;
 const targets = { host: '主機', service: '服務' };
+const managementSections = [
+  { label: '主機與服務', sections: ['hosts', 'services'] },
+  { label: '查詢設定', sections: ['templates', 'suites'] },
+  { label: '帳號與進階', sections: ['users', 'environments', 'credentials', 'jumps', 'host-json'] },
+];
 const statusNames = {
   queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
   attention: '需留意', unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
@@ -62,7 +67,8 @@ const banner = '<div role="alert" data-alert hidden></div>';
 // 產生清單沒有資料時顯示的訊息。
 const blank = (notice, detail = '') => '<div class="empty"><strong>' + html(notice) + '</strong>' + (detail ? '<p>' + html(detail) + '</p>' : '') + '</div>';
 // 建立頁面標題與簡短說明。
-const pageTitle = (title, description) => '<h1 class="page-title">' + html(title) + '</h1><p class="page-intro">' + html(description) + '</p>';
+const pageTitle = (title, description) => '<h1 class="page-title">' + html(title) + '</h1>' +
+  (description ? '<p class="page-intro">' + html(description) + '</p>' : '');
 // 將頁面內容包在共用樣式的面板內。
 const panel = content => '<section class="panel panel-body">' + content + '</section>';
 // 將同一組操作按鈕或連結排在一起。
@@ -245,15 +251,112 @@ function groupPage(main, target, id) {
   }
 }
 
+// 在原表單內新增 SSH 登入資料，成功後選用該筆資料。
+function configureSshLogin(form, credentialForm) {
+  const method = form.elements.sshMethod;
+  const selection = form.elements.credentialId;
+  const fields = form.querySelector('[data-ssh-fields]');
+  const add = form.querySelector('[data-add-ssh]');
+  const cancel = form.querySelector('[data-cancel-ssh]');
+  const feedback = form.querySelector('[data-ssh-feedback]');
+  const empty = form.querySelector('[data-ssh-empty]');
+  const save = form.querySelector('[data-save-settings]');
+  const name = credentialForm.elements.name;
+  const password = fields.querySelector('[data-ssh-password]');
+  const key = fields.querySelector('[data-ssh-key]');
+  const selections = new Map([[method.value, selection.value]]);
+  const credentials = config.credentials;
+  method.options[0].disabled = true;
+
+  // 依目前方式更新下拉選項，以及新增區塊裡可用的欄位。
+  function updateFields() {
+    const choices = sshOptions(credentials, method.value);
+    const selected = selections.get(method.value) || '';
+    selection.innerHTML = option('', '請選擇', selected) + options(choices, selected);
+    empty.hidden = choices.length > 0;
+    const usesKey = method.value === 'privateKey';
+    password.hidden = usesKey;
+    password.querySelector('input').disabled = usesKey;
+    key.hidden = !usesKey;
+    for (const field of key.querySelectorAll('input, textarea')) field.disabled = !usesKey;
+  }
+
+  // 開啟或收合新增區塊，讓兩個表單可以分開儲存。
+  function showFields(open) {
+    fields.hidden = !open;
+    fields.disabled = !open;
+    save.disabled = open;
+    add.hidden = open;
+    add.setAttribute('aria-expanded', String(open));
+    alert(fields, '');
+    if (open) {
+      name.value = form.elements.name.value.trim();
+      feedback.hidden = true;
+      name.focus();
+    } else {
+      credentialForm.reset();
+    }
+  }
+
+  add.addEventListener('click', () => showFields(true));
+  cancel.addEventListener('click', () => { showFields(false); add.focus(); });
+  method.addEventListener('change', () => {
+    const draftName = name.value;
+    credentialForm.reset();
+    if (!fields.hidden) name.value = draftName;
+    feedback.hidden = true;
+    alert(fields, '');
+    updateFields();
+  });
+  selection.addEventListener('change', () => {
+    selections.set(method.value, selection.value);
+    feedback.hidden = true;
+  });
+  credentialForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(credentialForm));
+    const kind = method.value;
+    const submit = fields.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    cancel.disabled = true;
+    method.disabled = true;
+    selection.disabled = true;
+    alert(fields, '');
+    try {
+      const { id } = await api('config/credentials', 'POST', { ...data, kind });
+      const record = { id, name: data.name.trim(), kind };
+      credentials.push(record);
+      if (config?.credentials && config.credentials !== credentials) config.credentials.push(record);
+      selections.set(kind, id);
+      showFields(false);
+      updateFields();
+      feedback.textContent = '已儲存並選用 ' + record.name + '。';
+      feedback.hidden = false;
+    } catch (error) {
+      alert(fields, error.message);
+    } finally {
+      submit.disabled = false;
+      cancel.disabled = false;
+      method.disabled = false;
+      selection.disabled = false;
+      if (fields.hidden) selection.focus();
+    }
+  });
+  updateFields();
+}
+
 // 顯示設定表單，處理儲存以及模板解析預覽。
 function renderEditor(main, kind, id, target, back) {
   const item = id === 'new' ? {} : byId(kind, id);
   if (!item || (kind === 'groups' && id !== 'new' && !admin() && item.owner !== config.user.id)) return missing(main);
+  const supportsSsh = kind === 'hosts' || kind === 'jumps';
   main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (kind === 'groups' ? targets[target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
     panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
-      '</div><div class="form-actions actions">' + button('儲存') + action(back, '返回') + '</div></form>');
+      '</div><div class="form-actions actions"><button type="submit" class="btn btn-primary" data-save-settings>儲存</button>' +
+      action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : ''));
   const form = main.querySelector('#editor');
   configureRoster(form);
+  if (supportsSsh) configureSshLogin(form, main.querySelector('#ssh-credential-form'));
   if (kind === 'credentials') {
     const type = form.elements.kind;
     const keyField = form.querySelector('[data-secret="privateKey"]');
@@ -281,53 +384,85 @@ function renderEditor(main, kind, id, target, back) {
   });
   attachSubmit(form, async data => {
     delete data.sample;
+    delete data.sshMethod;
     await api('config/' + kind + (id === 'new' ? '' : '/' + encodeURIComponent(id)), id === 'new' ? 'POST' : 'PUT', data);
     config = await api('config');
     location.hash = back;
   });
 }
 
-// 顯示各種管理設定及主機 JSON 匯入、匯出操作。
-function management(main, kind, id, type) {
-  if (!admin()) return missing(main);
-  const sections = ['hosts', 'services', 'jumps', 'credentials', 'templates', 'suites', 'users'];
-  const section = kind || 'hosts';
-  if (!sections.includes(section)) return missing(main);
-  const targeted = ['templates', 'suites'].includes(section);
-  if (id) return renderEditor(main, section, id, type, path('manage', section));
+// 產生目前管理分區的導覽連結。
+function managementLink(section, label, current) {
+  const selected = section === current;
+  return '<a class="btn ' + (selected ? 'btn-primary' : 'btn-outline-secondary') + '" href="' + path('manage', section) +
+    '"' + (selected ? ' aria-current="page"' : '') + '>' + html(label) + '</a>';
+}
+
+// 顯示管理清單及對應的新增、編輯操作。
+function managementList(main, section) {
+  const targeted = section === 'templates' || section === 'suites';
   const detailLabel = targeted ? '目標類型' : section === 'users' ? '角色' : section === 'hosts' ? '環境'
-    : section === 'services' ? '所在主機' : section === 'credentials' ? '憑證類型' : '位址';
+    : section === 'services' ? '所在主機' : section === 'credentials' ? '類型' : '位址';
   const rows = config[section].map(item => {
     const detail = targeted ? targets[item.target] : item.role || item.env ||
-      (section === 'services' ? hostFor(item)?.name : item.kind || item.host);
+      (section === 'services' ? hostFor(item)?.name : credentialKinds[item.kind] || item.host);
     return [html(item.name || item.username), html(detail || '—'), action(path('manage', section, item.id), '編輯')];
   });
-  const navigation = sections.map(key => action(path('manage', key), names[key])).join('');
   const additions = targeted ? Object.keys(targets).map(target =>
     action(path('manage', section, 'new', target), '新增' + targets[target] + names[section])).join('')
     : action(path('manage', section, 'new'), '新增' + names[section]);
-  main.innerHTML = pageTitle('設定管理', '維護部署資料、命令與帳號權限。') + '<nav class="secondary-nav">' + navigation + '</nav>' +
+  main.insertAdjacentHTML('beforeend',
     '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</header>' +
-    table(['名稱', detailLabel, '操作'], rows) + '</section>';
-  if (section !== 'hosts') return;
-  main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">新增環境</h2><form id="environment" class="form-actions">' + banner +
+    table(['名稱', detailLabel, '操作'], rows) + '</section>');
+}
+
+// 顯示現有環境，並提供新增環境的表單。
+function environmentSettings(main) {
+  main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">環境</h2><div class="pills settings-body">' +
+    config.environments.map(envBadge).join('') + '</div><form id="environment" class="form-actions">' + banner +
     '<label class="field"><span>環境名稱</span><input class="form-control" name="name" required></label><div class="form-actions">' +
-    button('新增環境') + '</div></form>') + panel('<h2 class="panel-title">主機 JSON</h2><form id="import" class="form-actions">' + banner +
-    '<label class="field"><span>選擇設定檔</span><input class="form-control" type="file" name="file" accept=".json,application/json" required></label><div class="form-actions actions">' +
-    button('匯入') + anchor('/api/hosts/export', '匯出主機 JSON', 'btn btn-outline-secondary') + '</div></form>'));
+    button('新增環境') + '</div></form>'));
   attachSubmit(main.querySelector('#environment'), async data => {
     await api('environments', 'PUT', data);
     config = await api('config');
+    management(main, 'environments');
     alert(main.querySelector('#environment'), '已新增環境。', false);
-    main.querySelector('#environment').reset();
   });
+}
+
+// 提供主機 JSON 的匯入和匯出操作。
+function hostJsonSettings(main) {
+  main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">主機 JSON</h2><form id="import" class="form-actions">' + banner +
+    '<label class="field"><span>選擇設定檔</span><input class="form-control" type="file" name="file" accept=".json,application/json" required></label><div class="form-actions actions">' +
+    button('匯入') + anchor('/api/hosts/export', '匯出主機 JSON', 'btn btn-outline-secondary') + '</div></form>'));
   attachSubmit(main.querySelector('#import'), async data => {
     const records = JSON.parse(await data.file.text());
     await api('hosts/import', 'POST', records);
     config = await api('config');
-    management(main, 'hosts');
+    main.querySelector('#import').reset();
     alert(main.querySelector('#import'), '已匯入主機設定。', false);
   });
+}
+
+// 依目前設定顯示三個管理入口與該分區的項目。
+function management(main, kind, id, type) {
+  if (!admin()) return missing(main);
+  const section = kind || 'hosts';
+  const active = managementSections.find(group => group.sections.includes(section));
+  if (!active) return missing(main);
+  if (id) {
+    if (!Array.isArray(config[section])) return missing(main);
+    return renderEditor(main, section, id, type, path('manage', section));
+  }
+  const primaryNav = managementSections.map(group =>
+    managementLink(group.sections[0], group.label, active.sections[0])).join('');
+  const sectionLabels = { ...names, credentials: '共用登入資料', environments: '環境', 'host-json': '主機 JSON' };
+  const secondaryNav = active.sections.map(key => managementLink(key, sectionLabels[key], section)).join('');
+  main.innerHTML = pageTitle('設定管理', '') + '<nav class="secondary-nav management-sections" aria-label="管理分區">' + primaryNav +
+    '</nav><nav class="secondary-nav management-items" aria-label="' + active.label + '設定">' + secondaryNav + '</nav>';
+  if (section === 'environments') environmentSettings(main);
+  else if (section === 'host-json') hostJsonSettings(main);
+  else managementList(main, section);
 }
 
 // 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
