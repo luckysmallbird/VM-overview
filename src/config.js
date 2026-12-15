@@ -10,6 +10,15 @@ export const canView = (user, env) => user.role === 'admin' || user.envs.include
 export const hostFor = (config, target, record) =>
   target === 'host' ? record : find(config.hosts, record?.hostId);
 
+// 找出使用這筆登入資料的主機、跳板及 SSH 帳號。
+function credentialReferences(config, credentialId) {
+  const hosts = config.hosts.filter(host => host.credentialId === credentialId || host.sudoCredentialId === credentialId)
+    .map(({ id, name, username }) => ({ target: 'hosts', id, name, username }));
+  const jumps = config.jumps.filter(jump => jump.credentialId === credentialId)
+    .map(({ id, name, username }) => ({ target: 'jumps', id, name, username }));
+  return [...hosts, ...jumps];
+}
+
 // 依使用者權限篩選設定，整理成可回傳給網頁的資料。
 export function visibleConfiguration(config, user) {
   const { hosts, services, templates, suites, groups } = config;
@@ -39,7 +48,8 @@ export function visibleConfiguration(config, user) {
 
   if (admin) {
     visible.jumps = config.jumps;
-    visible.credentials = config.credentials.map(({ id, name, kind }) => ({ id, name, kind }));
+    visible.credentials = config.credentials.map(({ id, name, kind }) =>
+      ({ id, name, kind, references: credentialReferences(config, id) }));
     visible.users = config.users.map(({ id, username, role, envs, active, elevated }) =>
       ({ id, username, role, envs, active, elevated }));
   }
@@ -75,19 +85,54 @@ function ids(value, allowed, label, min = 0) {
   return value;
 }
 
-// 驗證 SSH 位址、埠號、主機金鑰指紋及憑證。
-function connection(input, config) {
+// 驗證 SSH 位址和埠號。
+function sshAddress(input) {
   const host = string(input.host, '主機位址');
   if (!/^[a-z0-9_.:\[\]-]+$/i.test(host)) throw new InputError('主機位址格式不正確。');
-  const fingerprint = string(input.fingerprint, 'SSH 主機指紋');
-  if (!/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fingerprint)) throw new InputError('請提供 SHA256 SSH 主機指紋。');
+  return { host, port: number(input.port ?? 22, 1, 65535, 'SSH 埠') };
+}
+
+// 驗證 SSH 登入資料與已確認的主機指紋。
+function connection(input, config) {
+  const address = sshAddress(input);
+  const fingerprint = string(input.fingerprint, 'SSH 主機指紋', 255, false);
+  if (!/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fingerprint)) throw new InputError('請先確認 SSH 主機指紋。');
   const credential = find(config.credentials, input.credentialId);
-  if (!credential || credential.kind === 'sudo') throw new InputError('請選擇 SSH 憑證。');
+  if (!credential || credential.kind === 'sudo') throw new InputError('請選擇 SSH 登入資料。');
   return {
-    host, fingerprint, credentialId: credential.id,
-    port: number(input.port ?? 22, 1, 65535, 'SSH 埠'),
+    ...address, fingerprint, credentialId: credential.id,
     username: string(input.username, 'SSH 登入帳號', 100),
   };
+}
+
+// 依設定順序驗證跳板清單。
+function sshJumps(input, config) {
+  return ids(input.jumps || [], config.jumps.map(jump => jump.id), '跳板順序');
+}
+
+// 依測試步驟驗證位址、跳板及登入資料。
+export function sshTestTarget(input, config, discover) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InputError('請提供有效的連線設定。');
+  const kind = choice(input.kind, ['hosts', 'jumps'], '連線類型');
+  return {
+    ...(discover ? sshAddress(input) : connection(input, config)),
+    jumps: kind === 'hosts' ? sshJumps(input, config) : [],
+  };
+}
+
+// 在同一次寫入交易中檢查引用，再刪除未使用的登入資料。
+export async function deleteCredential(store, user, id) {
+  if (user.role !== 'admin') throw new InputError('權限不足。', 403);
+  await store.transaction(async () => {
+    const config = await store.configuration();
+    if (!find(config.credentials, id)) throw new InputError('找不到這筆登入資料。', 404);
+    const references = credentialReferences(config, id);
+    if (references.length) {
+      const locations = references.map(({ target, name }) => (target === 'hosts' ? '主機 ' : '跳板 ') + name);
+      throw new InputError('請先更換以下項目的登入或提權設定：' + locations.join('、') + '。', 409);
+    }
+    await store.save('credentials', config.credentials.filter(credential => credential.id !== id));
+  });
 }
 
 // 檢查權限及欄位後，新增或更新指定類型的 JSON 資料。
@@ -111,7 +156,7 @@ export async function saveEntity(store, user, kind, input, id) {
         Object.assign(record, connection(input, config));
         if (kind === 'hosts') {
           record.env = choice(input.env, config.environments, '環境');
-          record.jumps = ids(input.jumps || [], config.jumps.map(jump => jump.id), '跳板順序');
+          record.jumps = sshJumps(input, config);
           record.sudo = input.sudo === true;
           record.sudoCredentialId = '';
           if (record.sudo && input.sudoCredentialId) {

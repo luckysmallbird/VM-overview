@@ -12,6 +12,7 @@ const managementSections = [
 const statusNames = {
   queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
   attention: '需留意', unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
+  'host-key': '主機指紋不符', authentication: 'SSH 登入失敗',
   configuration: '設定錯誤', command: '命令失敗', privilege: '提權失敗', parse: '解析失敗',
   'output-limit': '輸出超過上限', error: '執行失敗',
 };
@@ -321,6 +322,7 @@ function configureSshLogin(form, credentialForm) {
     cancel.disabled = true;
     method.disabled = true;
     selection.disabled = true;
+    let saved = false;
     alert(fields, '');
     try {
       const { id } = await api('config/credentials', 'POST', { ...data, kind });
@@ -332,6 +334,7 @@ function configureSshLogin(form, credentialForm) {
       updateFields();
       feedback.textContent = '已儲存並選用 ' + record.name + '。';
       feedback.hidden = false;
+      saved = true;
     } catch (error) {
       alert(fields, error.message);
     } finally {
@@ -339,10 +342,130 @@ function configureSshLogin(form, credentialForm) {
       cancel.disabled = false;
       method.disabled = false;
       selection.disabled = false;
-      if (fields.hidden) selection.focus();
+      if (saved) {
+        selection.dispatchEvent(new Event('change', { bubbles: true }));
+        feedback.hidden = false;
+        selection.focus();
+      }
     }
   });
   updateFields();
+}
+
+// 取得指紋並等待確認，成功登入後才將指紋交給主機表單。
+function configureSshTest(form, kind) {
+  const section = form.querySelector('[data-ssh-test]');
+  const fingerprint = form.elements.fingerprint;
+  const test = section.querySelector('[data-test-ssh]');
+  const refresh = section.querySelector('[data-refresh-fingerprint]');
+  const confirm = section.querySelector('[data-confirm-fingerprint]');
+  const review = section.querySelector('[data-fingerprint-review]');
+  const instruction = section.querySelector('[data-fingerprint-instruction]');
+  const observedText = section.querySelector('[data-observed-fingerprint]');
+  const status = section.querySelector('[data-connection-status]');
+  let observed = '';
+  let pending = false;
+
+  // 依位址、埠號和跳板辨識目前的連線路徑。
+  const routeKey = data => JSON.stringify([data.host?.trim(), data.port, data.jumps || []]);
+  // 連線路徑和登入資料一起用來判斷測試結果是否仍適用。
+  const loginKey = data => JSON.stringify([data.username?.trim(), data.credentialId]);
+  let route = routeKey(formValue(form));
+  let login = loginKey(formValue(form));
+
+  // 更新提示及各測試按鈕的可用狀態。
+  function showStatus(message) {
+    status.textContent = message;
+    status.hidden = !message;
+    refresh.hidden = !fingerprint.value;
+    review.hidden = !observed;
+  }
+
+  // 位址或跳板有變更時撤銷先前確認；只有帳密變更時保留指紋。
+  function syncConnection(data = formValue(form)) {
+    const nextRoute = routeKey(data);
+    const nextLogin = loginKey(data);
+    if (nextRoute === route && nextLogin === login) return;
+    if (nextRoute !== route) {
+      fingerprint.value = '';
+      observed = '';
+    }
+    route = nextRoute;
+    login = nextLogin;
+    alert(section, '');
+    showStatus(fingerprint.value ? '已確認主機指紋。' : '');
+  }
+
+  // 一次只送出一個測試，將結果套用到原先的路徑或登入資料。
+  async function runTest(step) {
+    if (pending) return;
+    const data = formValue(form);
+    syncConnection(data);
+    const discover = step === 'discover' || (step === 'test' && !fingerprint.value);
+    const pin = step === 'confirm' ? observed : fingerprint.value;
+    if (!discover && (!pin || !data.username?.trim() || !data.credentialId)) {
+      alert(section, '請填寫 SSH 登入帳號並選擇登入資料，再測試連線。');
+      return;
+    }
+    const currentRoute = route;
+    const currentLogin = login;
+    let focus;
+    const input = { kind, host: data.host, port: data.port, jumps: data.jumps };
+    if (discover) observed = '';
+    pending = true;
+    test.disabled = refresh.disabled = confirm.disabled = true;
+    alert(section, '');
+    showStatus(discover ? '正在取得主機指紋…' : '正在測試 SSH 登入…');
+    try {
+      if (discover) {
+        const result = await api('ssh/fingerprint', 'POST', input);
+        if (currentRoute !== route) return;
+        observed = result.fingerprint;
+        observedText.textContent = observed;
+        instruction.textContent = fingerprint.value && fingerprint.value.replace(/=$/, '') !== observed
+          ? '取得的指紋與已確認的指紋不同。請確認主機金鑰確實有變更，再測試登入。'
+          : '請確認這是你要連線的主機，再測試登入。';
+        showStatus('');
+        focus = confirm;
+      } else {
+        await api('ssh/test', 'POST', {
+          ...input, fingerprint: pin, username: data.username, credentialId: data.credentialId,
+        });
+        if (currentRoute !== route || currentLogin !== login) return;
+        fingerprint.value = pin;
+        observed = '';
+        showStatus('SSH 登入成功，可以儲存設定。');
+        focus = test;
+      }
+    } catch (error) {
+      if (currentRoute === route && (discover || currentLogin === login)) {
+        showStatus('');
+        alert(section, error.message);
+      }
+    } finally {
+      pending = false;
+      test.disabled = refresh.disabled = confirm.disabled = false;
+      focus?.focus();
+    }
+  }
+
+  form.addEventListener('input', () => syncConnection());
+  form.addEventListener('change', () => syncConnection());
+  form.addEventListener('click', event => {
+    if (event.target.closest('[data-add], [data-move], [data-remove]')) syncConnection();
+  });
+  test.addEventListener('click', () => runTest('test'));
+  refresh.addEventListener('click', () => runTest('discover'));
+  confirm.addEventListener('click', () => runTest('confirm'));
+  showStatus(fingerprint.value ? '已確認主機指紋。' : '');
+
+  // 儲存前確認表單指紋仍對應目前的連線路徑。
+  return data => {
+    syncConnection(data);
+    if (pending) throw new Error('請等 SSH 連線測試完成後再儲存。');
+    if (!fingerprint.value) throw new Error('請先按「測試 SSH 連線」並確認主機指紋。');
+    data.fingerprint = fingerprint.value;
+  };
 }
 
 // 顯示設定表單，處理儲存以及模板解析預覽。
@@ -357,6 +480,7 @@ function renderEditor(main, kind, id, target, back) {
   const form = main.querySelector('#editor');
   configureRoster(form);
   if (supportsSsh) configureSshLogin(form, main.querySelector('#ssh-credential-form'));
+  const verifySsh = supportsSsh ? configureSshTest(form, kind) : null;
   if (kind === 'credentials') {
     const type = form.elements.kind;
     const keyField = form.querySelector('[data-secret="privateKey"]');
@@ -383,6 +507,7 @@ function renderEditor(main, kind, id, target, back) {
     } catch (error) { result.textContent = error.message; }
   });
   attachSubmit(form, async data => {
+    verifySsh?.(data);
     delete data.sample;
     delete data.sshMethod;
     await api('config/' + kind + (id === 'new' ? '' : '/' + encodeURIComponent(id)), id === 'new' ? 'POST' : 'PUT', data);
@@ -402,10 +527,10 @@ function managementLink(section, label, current) {
 function managementList(main, section) {
   const targeted = section === 'templates' || section === 'suites';
   const detailLabel = targeted ? '目標類型' : section === 'users' ? '角色' : section === 'hosts' ? '環境'
-    : section === 'services' ? '所在主機' : section === 'credentials' ? '類型' : '位址';
+    : section === 'services' ? '所在主機' : '位址';
   const rows = config[section].map(item => {
     const detail = targeted ? targets[item.target] : item.role || item.env ||
-      (section === 'services' ? hostFor(item)?.name : credentialKinds[item.kind] || item.host);
+      (section === 'services' ? hostFor(item)?.name : item.host);
     return [html(item.name || item.username), html(detail || '—'), action(path('manage', section, item.id), '編輯')];
   });
   const additions = targeted ? Object.keys(targets).map(target =>
@@ -414,6 +539,45 @@ function managementList(main, section) {
   main.insertAdjacentHTML('beforeend',
     '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</header>' +
     table(['名稱', detailLabel, '操作'], rows) + '</section>');
+}
+
+// 顯示共用登入資料的用途與帳號，提供未使用資料的刪除操作。
+function credentialManagement(main) {
+  const rows = config.credentials.map(credential => {
+    const references = credential.references || [];
+    const usage = references.map(({ target, id, name, username }) =>
+      '<div>' + anchor(path('manage', target, id), names[target] + ' ' + name) + ' · ' + html(username || '帳號未設定') + '</div>').join('');
+    const remove = references.length ? '<span class="muted">使用中</span>'
+      : '<button type="button" class="btn btn-outline-secondary" data-delete-credential="' + html(credential.id) +
+        '" aria-label="' + html('刪除 ' + credential.name) + '">刪除</button>';
+    return [html(credential.name), html(credentialKinds[credential.kind]),
+      usage || '<span class="muted">尚未使用</span>', actionRow(action(path('manage', 'credentials', credential.id), '編輯') + remove)];
+  });
+  main.insertAdjacentHTML('beforeend', '<section class="panel" id="credential-management">' +
+    '<header class="panel-body"><div class="tool-row"><h2 class="panel-title">共用登入資料</h2>' +
+    action(path('manage', 'credentials', 'new'), '新增登入資料') + '</div>' + banner + '</header>' +
+    table(['名稱', '類型', '使用位置與 SSH 帳號', '操作'], rows) + '</section>');
+  const panel = main.querySelector('#credential-management');
+  panel.addEventListener('click', async event => {
+    const control = event.target.closest('[data-delete-credential]');
+    if (!control) return;
+    const credential = byId('credentials', control.dataset.deleteCredential);
+    if (!credential || !window.confirm('確定要刪除「' + credential.name + '」？')) return;
+    control.disabled = true;
+    alert(panel, '');
+    try {
+      await api('config/credentials/' + encodeURIComponent(credential.id), 'DELETE');
+      if (config?.credentials) config.credentials = config.credentials.filter(item => item.id !== credential.id);
+      if (main.isConnected) {
+        management(main, 'credentials');
+        alert(main.querySelector('#credential-management'), '已刪除「' + credential.name + '」。', false);
+      }
+    } catch (error) {
+      alert(panel, error.message);
+    } finally {
+      control.disabled = false;
+    }
+  });
 }
 
 // 顯示現有環境，並提供新增環境的表單。
@@ -462,6 +626,7 @@ function management(main, kind, id, type) {
     '</nav><nav class="secondary-nav management-items" aria-label="' + active.label + '設定">' + secondaryNav + '</nav>';
   if (section === 'environments') environmentSettings(main);
   else if (section === 'host-json') hostJsonSettings(main);
+  else if (section === 'credentials') credentialManagement(main);
   else managementList(main, section);
 }
 

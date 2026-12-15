@@ -113,6 +113,20 @@ function sshLogin(credentials, credentialId) {
     '<button class="btn btn-outline-secondary" type="button" data-cancel-ssh>取消</button></div></fieldset></div></div>';
 }
 
+// 顯示連線測試和指紋確認，將已確認的指紋交由表單儲存。
+function sshConnectionTest(fingerprint) {
+  return '<section class="full settings-section" data-ssh-test>' +
+    '<h2 class="panel-title">SSH 連線測試</h2>' +
+    '<input type="hidden" name="fingerprint" value="' + html(fingerprint) + '">' +
+    '<div class="settings-body actions"><button class="btn btn-outline-secondary" type="button" data-test-ssh>測試 SSH 連線</button>' +
+    '<button class="btn btn-outline-secondary" type="button" data-refresh-fingerprint hidden>重新取得指紋</button></div>' +
+    '<p class="settings-body muted" role="status" data-connection-status hidden></p>' +
+    '<div role="alert" data-alert hidden></div>' +
+    '<div class="settings-body" data-fingerprint-review hidden><p data-fingerprint-instruction></p>' +
+    '<p><code data-observed-fingerprint></code></p>' +
+    '<button class="btn btn-primary" type="button" data-confirm-fingerprint>確認指紋並測試登入</button></div></section>';
+}
+
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
   const envs = values(config.environments);
@@ -123,13 +137,14 @@ export function editorFields(config, kind, item, target) {
     case 'jumps': {
       const base = main + (kind === 'hosts' ? select('env', '環境', envs, item.env) : '') +
         input('host', '位址', item.host) + input('port', 'SSH 埠', item.port ?? 22, 'number') +
-        input('username', 'SSH 登入帳號', item.username) + input('fingerprint', 'SSH SHA256 主機指紋', item.fingerprint) +
+        input('username', 'SSH 登入帳號', item.username) +
         sshLogin(config.credentials, item.credentialId);
-      if (kind === 'jumps') return base;
+      const test = sshConnectionTest(item.fingerprint);
+      if (kind === 'jumps') return base + test;
       return base + '<details class="full settings-section"><summary>進階連線設定</summary><div class="form-grid settings-body">' +
         roster('jumps', '跳板順序', listed(config.jumps), item.jumps) + checkbox('sudo', '允許 sudo 提權', item.sudo) +
         select('sudoCredentialId', 'sudo 提權密碼（免密碼可留空）', listed(config.credentials.filter(row => row.kind === 'sudo')), item.sudoCredentialId, true) +
-        '</div></details>';
+        '</div></details>' + test;
     }
     case 'services':
       return main + select('hostId', '所在主機', config.hosts.map(host => [host.id, host.name + ' · ' + host.env]), item.hostId) +

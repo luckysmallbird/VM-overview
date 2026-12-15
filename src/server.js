@@ -4,8 +4,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
-import { canView, hostFor, resolveRun, saveEntity, visibleConfiguration } from './config.js';
-import { execute, parseOutput } from './execute.js';
+import { canView, deleteCredential, hostFor, resolveRun, saveEntity, sshTestTarget, visibleConfiguration } from './config.js';
+import { ExecutionError, execute, parseOutput, testSsh } from './execute.js';
 
 const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
 const sessionDuration = 8 * 60 * 60 * 1000;
@@ -87,6 +87,21 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json({ user: { id, username, role, elevated }, ...visibleConfiguration(config, req.account) });
   });
 
+  // 讓管理員取得單一 SSH 端點的指紋，或用已確認的指紋測試登入。
+  app.post('/api/ssh/:step', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const { step } = req.params;
+    if (step !== 'fingerprint' && step !== 'test') throw new InputError('找不到這個測試步驟。', 404);
+    const discover = step === 'fingerprint';
+    const config = await store.configuration();
+    const target = sshTestTarget(req.body, config, discover);
+    try {
+      res.json(await testSsh(store, config, target, discover));
+    } catch (error) {
+      throw new InputError(error instanceof ExecutionError ? error.message : '無法測試 SSH 連線。請確認登入資料及主機設定。');
+    }
+  });
+
   // 讓管理員用範例文字預覽解析結果。
   app.post('/api/preview', async (req, res) => {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
@@ -157,6 +172,12 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   app.put('/api/config/:kind/:id', async (req, res) => {
     const id = await saveEntity(store, req.account, req.params.kind, req.body, req.params.id);
     res.json({ id });
+  });
+
+  // 刪除未被主機或跳板使用的登入資料。
+  app.delete('/api/config/credentials/:id', async (req, res) => {
+    await deleteCredential(store, req.account, req.params.id);
+    res.json({ ok: true });
   });
 
   // 依目標當時與目前的環境權限篩選執行結果。

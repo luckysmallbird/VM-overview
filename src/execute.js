@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads';
 
 const outputLimit = 64 * 1024;
 
-class ExecutionError extends Error {
+export class ExecutionError extends Error {
   // 建立含結果代碼的執行錯誤。
   constructor(code, message) {
     super(message);
@@ -24,24 +24,36 @@ function secretFor(store, config, id) {
 }
 
 // 建立 SSH 連線，收到中止訊號時關閉連線。
-function connect(client, options, signal) {
-  return new Promise((resolve, reject) => {
-    client.once('ready', resolve);
-    client.once('error', reject);
-    signal.addEventListener('abort', () => {
-      client.destroy();
-      reject(signal.reason);
-    }, { once: true });
-    client.connect(options);
-  });
+async function connect(client, options, signal) {
+  signal.throwIfAborted();
+  let abort;
+  try {
+    await new Promise((resolve, reject) => {
+      client.once('ready', resolve);
+      client.on('error', reject);
+      client.once('close', () => reject(new ExecutionError('connection', 'SSH 連線已關閉。')));
+      abort = () => { reject(signal.reason); client.destroy(); };
+      signal.addEventListener('abort', abort, { once: true });
+      client.connect(options);
+    });
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 // 透過目前的跳板開啟通往下一站的 SSH 通道。
-function forward(client, host, port, signal) {
-  return new Promise((resolve, reject) => {
-    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    client.forwardOut('127.0.0.1', 0, host, port, (error, stream) => error ? reject(error) : resolve(stream));
-  });
+async function forward(client, host, port, signal) {
+  signal.throwIfAborted();
+  let abort;
+  try {
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      client.forwardOut('127.0.0.1', 0, host, port, (error, stream) => error ? reject(error) : resolve(stream));
+    });
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 // 將文字包成可安全傳入 shell 的單一參數。
@@ -106,55 +118,89 @@ function redact(value, secrets) {
   return result;
 }
 
-// 依序連過跳板，執行命令後清理整條 SSH 連線。
-async function runSsh(store, config, host, command, elevated, signal) {
+// 傳遞已確認的 SSH 連線，或只觀察目的地主機金鑰。
+async function withSshRoute(store, config, host, signal, action, discover = false) {
   const clients = [];
   const secrets = [];
-  let socket;
-  let stage = 'connection';
   try {
     const route = [...host.jumps.map(id => config.jumps.find(jump => jump.id === id)), host];
-    for (const hop of route) {
+    for (const [index, hop] of route.entries()) {
       if (!hop) throw new ExecutionError('configuration', '找不到設定中的跳板。');
-      const credential = secretFor(store, config, hop.credentialId);
-      secrets.push(credential.value, credential.passphrase);
+      const destination = index === route.length - 1;
+      const observe = discover && destination;
+      const label = destination ? '目的主機' : '跳板「' + hop.name + '」';
       const previous = clients.at(-1);
-      if (previous) socket = await forward(previous, hop.host, hop.port, signal);
-      const client = new Client();
-      clients.push(client);
-      await connect(client, {
-        host: hop.host, port: hop.port, sock: socket, username: hop.username,
-        readyTimeout: 120000,
-        password: credential.kind === 'password' ? credential.value : undefined,
-        privateKey: credential.kind === 'privateKey' ? credential.value : undefined,
-        passphrase: credential.passphrase,
-        // 比對伺服器提供的 SSH 主機金鑰指紋與已登記的指紋。
-        hostVerifier(key) {
-          const actual = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=$/, '');
-          return actual === hop.fingerprint.replace(/=$/, '');
-        },
-      }, signal);
+      const expected = hop.fingerprint?.replace(/=$/, '');
+      let fingerprint;
+      try {
+        const credential = observe ? null : secretFor(store, config, hop.credentialId);
+        if (credential) secrets.push(credential.value, credential.passphrase);
+        const socket = previous ? await forward(previous, hop.host, hop.port, signal) : undefined;
+        const client = new Client();
+        clients.push(client);
+        await connect(client, {
+          host: hop.host, port: hop.port, sock: socket, username: observe ? 'host-key-check' : hop.username,
+          readyTimeout: 120000,
+          password: credential?.kind === 'password' ? credential.value : undefined,
+          privateKey: credential?.kind === 'privateKey' ? credential.value : undefined,
+          passphrase: credential?.passphrase,
+          // 讀取指紋時拒絕握手，避免進入登入驗證。
+          hostVerifier(key) {
+            fingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=$/, '');
+            return !observe && fingerprint === expected;
+          },
+        }, signal);
+      } catch (error) {
+        if (signal.aborted) throw signal.reason;
+        if (observe && fingerprint) return fingerprint;
+        if (fingerprint && fingerprint !== expected) {
+          throw new ExecutionError('host-key', label + '的指紋與已確認的指紋不同。請核對主機金鑰後再重新取得指紋。');
+        }
+        if (error.level === 'client-authentication') {
+          throw new ExecutionError('authentication', label + '拒絕登入。請確認 SSH 帳號及登入資料。');
+        }
+        if (error instanceof ExecutionError) throw error;
+        throw new ExecutionError('connection', '無法連線至' + label + '。請確認位址、SSH 埠與跳板路徑。');
+      }
     }
+    return await action(clients.at(-1), secrets);
+  } finally {
+    for (const client of clients.reverse()) client.destroy();
+  }
+}
 
+// 依序連過跳板，再執行一般或提權的 SSH 命令。
+async function runSsh(store, config, host, command, elevated, signal) {
+  return withSshRoute(store, config, host, signal, async (client, secrets) => {
     let sudoPassword;
     if (elevated && host.sudoCredentialId) {
       sudoPassword = secretFor(store, config, host.sudoCredentialId).value;
       secrets.push(sudoPassword);
     }
-    stage = 'command';
     const invocation = elevated && !sudoPassword ? 'sudo -n -- sh -c ' + shellQuote(command) : command;
-    const result = await collect(clients.at(-1), invocation, sudoPassword, signal);
-    result.stdout = redact(result.stdout, secrets);
-    result.stderr = redact(result.stderr, secrets);
-    return result;
-  } catch (error) {
-    if (signal.aborted) throw signal.reason;
-    if (error instanceof ExecutionError) throw error;
-    throw new ExecutionError(stage, stage === 'connection'
-      ? 'SSH 連線或驗證失敗，請確認路徑、憑證及主機指紋。'
-      : 'SSH 命令執行中斷。');
+    try {
+      signal.throwIfAborted();
+      const result = await collect(client, invocation, sudoPassword, signal);
+      result.stdout = redact(result.stdout, secrets);
+      result.stderr = redact(result.stderr, secrets);
+      return result;
+    } catch (error) {
+      if (signal.aborted) throw signal.reason;
+      if (error instanceof ExecutionError) throw error;
+      throw new ExecutionError('command', 'SSH 命令執行中斷。');
+    }
+  });
+}
+
+// 取得目的地主機指紋，或驗證已確認的 SSH 登入。
+export async function testSsh(store, config, target, discover) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', 'SSH 連線逾時。請確認位址、埠號及跳板路徑。')), 20000);
+  try {
+    const result = await withSshRoute(store, config, target, controller.signal, () => ({ ok: true }), discover);
+    return discover ? { fingerprint: result } : result;
   } finally {
-    for (const client of clients.reverse()) client.destroy();
+    clearTimeout(timeout);
   }
 }
 
