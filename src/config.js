@@ -1,7 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { InputError, hashPassword, hasValidPasswordLength, minPasswordLength, maxPasswordLength } from './store.js';
 
 export const entities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites', 'users'];
+const removableEntities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites'];
+const entityLabels = { hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料',
+  groups: '群組', templates: '命令模板', suites: '命令群' };
 // 依 ID 找出對應的資料。
 const find = (items, id) => items.find(item => item.id === id);
 // 判斷帳號能否查看指定環境。
@@ -17,6 +20,21 @@ function credentialReferences(config, credentialId) {
   const jumps = config.jumps.filter(jump => jump.credentialId === credentialId)
     .map(({ id, name, username }) => ({ target: 'jumps', id, name, username }));
   return [...hosts, ...jumps];
+}
+
+// 找出刪除前必須先調整的設定，歷史執行紀錄保留原樣。
+function entityReferences(config, kind, id) {
+  const references = [];
+  const add = (target, records) => references.push(...records.map(({ id, name }) => ({ target, id, name })));
+  if (kind === 'credentials') return credentialReferences(config, id);
+  if (kind === 'hosts') add('services', config.services.filter(service => service.hostId === id));
+  if (kind === 'hosts' || kind === 'services') {
+    const target = kind === 'hosts' ? 'host' : 'service';
+    add('groups', config.groups.filter(group => group.target === target && group.members.includes(id)));
+  }
+  if (kind === 'jumps') add('hosts', config.hosts.filter(host => (host.jumps || []).includes(id)));
+  if (kind === 'templates') add('suites', config.suites.filter(suite => suite.templates.includes(id)));
+  return references;
 }
 
 // 依使用者權限篩選設定，整理成可回傳給網頁的資料。
@@ -52,6 +70,8 @@ export function visibleConfiguration(config, user) {
       ({ id, name, kind, createdAt, references: credentialReferences(config, id) }));
     visible.users = config.users.map(({ id, username, role, envs, active, elevated }) =>
       ({ id, username, role, envs, active, elevated }));
+    visible.references = Object.fromEntries(removableEntities.filter(kind => kind !== 'credentials').map(kind => [kind,
+      Object.fromEntries(config[kind].map(item => [item.id, entityReferences(config, kind, item.id)]))]));
   }
   return visible;
 }
@@ -71,7 +91,7 @@ function choice(value, options, label) {
 
 // 將輸入轉成整數並檢查範圍。
 function number(value, low, high, label) {
-  const parsed = Number(value);
+  const parsed = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
   if (!Number.isInteger(parsed) || parsed < low || parsed > high) throw new InputError(label + '超出範圍。');
   return parsed;
 }
@@ -110,28 +130,46 @@ function sshJumps(input, config) {
   return ids(input.jumps || [], config.jumps.map(jump => jump.id), '跳板順序');
 }
 
+// 選用指定的 sudo 密碼。空值表示主機以免密碼 sudo 執行。
+function sudoCredential(input, config) {
+  return input.sudoCredentialId
+    ? choice(input.sudoCredentialId, config.credentials.filter(item => item.kind === 'sudo').map(item => item.id), 'sudo 提權密碼')
+    : '';
+}
+
 // 依測試步驟驗證位址、跳板及登入資料。
-export function sshTestTarget(input, config, discover) {
+export function sshTestTarget(input, config, discover, elevated = false) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InputError('請提供有效的連線設定。');
   const kind = choice(input.kind, ['hosts', 'jumps'], '連線類型');
+  if (elevated && (kind !== 'hosts' || input.sudo !== true)) throw new InputError('請先在主機設定選擇 sudo 提權方式。');
   return {
     ...(discover ? sshAddress(input) : connection(input, config)),
-    jumps: kind === 'hosts' ? sshJumps(input, config) : [],
+    jumps: sshJumps(input, config),
+    ...(elevated ? { sudoCredentialId: sudoCredential(input, config) } : {}),
   };
 }
 
-// 在同一次寫入交易中檢查引用，再刪除未使用的登入資料。
-export async function deleteCredential(store, user, id) {
-  if (user.role !== 'admin') throw new InputError('權限不足。', 403);
+// 在同一次寫入交易中確認權限和引用，再刪除設定。
+export async function deleteEntity(store, user, kind, id) {
+  if (!removableEntities.includes(kind)) throw new InputError('此設定類型不支援刪除。', 404);
+  if (user.role !== 'admin' && (kind !== 'groups' || user.role !== 'dev')) throw new InputError('權限不足。', 403);
   await store.transaction(async () => {
     const config = await store.configuration();
-    if (!find(config.credentials, id)) throw new InputError('找不到這筆登入資料。', 404);
-    const references = credentialReferences(config, id);
-    if (references.length) {
-      const locations = references.map(({ target, name }) => (target === 'hosts' ? '主機 ' : '跳板 ') + name);
-      throw new InputError('請先更換以下項目的登入或提權設定：' + locations.join('、') + '。', 409);
+    const account = find(config.users, user.id);
+    if (!account?.active || (account.role !== 'admin' && (kind !== 'groups' || account.role !== 'dev'))) {
+      throw new InputError('權限不足。', 403);
     }
-    await store.save('credentials', config.credentials.filter(credential => credential.id !== id));
+    const record = find(config[kind], id);
+    if (!record) throw new InputError('找不到這筆資料。', 404);
+    if (account.role !== 'admin' && (record.owner !== account.id || !visibleConfiguration(config, account).groups.some(group => group.id === id))) {
+      throw new InputError('權限不足。', 403);
+    }
+    const references = entityReferences(config, kind, id);
+    if (references.length) {
+      const locations = references.map(({ target, name }) => entityLabels[target] + '「' + name + '」');
+      throw new InputError('這筆資料仍被使用。請先調整以下項目的設定：' + locations.join('、') + '。', 409);
+    }
+    await store.save(kind, config[kind].filter(item => item.id !== id));
   });
 }
 
@@ -158,11 +196,7 @@ export async function saveEntity(store, user, kind, input, id) {
           record.env = choice(input.env, config.environments, '環境');
           record.jumps = sshJumps(input, config);
           record.sudo = input.sudo === true;
-          record.sudoCredentialId = '';
-          if (record.sudo && input.sudoCredentialId) {
-            record.sudoCredentialId = choice(input.sudoCredentialId,
-              config.credentials.filter(credential => credential.kind === 'sudo').map(credential => credential.id), '提權憑證');
-          }
+          record.sudoCredentialId = record.sudo ? sudoCredential(input, config) : '';
         }
         break;
       case 'services': {
@@ -230,9 +264,17 @@ export async function saveEntity(store, user, kind, input, id) {
         if (!/^[a-z0-9_.-]+$/i.test(record.username)) throw new InputError('帳號格式不正確。');
         if (rows.some(item => item.id !== id && item.username === record.username)) throw new InputError('帳號名稱已使用。');
         record.role = choice(input.role, ['admin', 'dev', 'viewer'], '角色');
-        record.envs = record.role === 'dev' ? ['DEV'] : ids(input.envs || [], config.environments, '授權環境');
         record.active = input.active !== false;
+        record.envs = record.role === 'dev' ? ['DEV'] : record.role === 'admin' ? [] :
+          ids(input.envs || [], config.environments, '授權環境');
+        if (record.role === 'viewer' && record.active && !record.envs.length) {
+          throw new InputError('請先為檢視者選擇至少一個授權環境。');
+        }
         record.elevated = record.role === 'dev' && input.elevated === true;
+        if (old?.active && old.role === 'admin' && (!record.active || record.role !== 'admin') &&
+            !rows.some(item => item.id !== id && item.role === 'admin' && item.active)) {
+          throw new InputError('至少須保留一位啟用中的管理員。', 409);
+        }
         if (id === user.id && (!record.active || record.role !== 'admin')) throw new InputError('請由另一位管理員變更自己的權限。');
         if (input.password) {
           if (!hasValidPasswordLength(input.password)) {
@@ -251,8 +293,80 @@ export async function saveEntity(store, user, kind, input, id) {
   });
 }
 
-// 展開目標與命令，逐一檢查環境和提權權限；有越權就拒絕整批。
-export function resolveRun(config, user, input) {
+// 整理匯入時會新增或變更的欄位，讓使用者比對設定內容。
+function hostImportChanges(config, before, after) {
+  const fields = { name: '名稱', env: '環境', host: '位址', port: 'SSH 埠', username: 'SSH 帳號',
+    credentialId: 'SSH 登入資料', fingerprint: '主機指紋', jumps: '跳板順序',
+    sudo: 'sudo 提權', sudoCredentialId: 'sudo 密碼' };
+  // 將引用 ID 轉成容易辨識的設定名稱。
+  function reference(kind, id) {
+    const item = find(config[kind], id);
+    return item ? `${item.name} (${id})` : id;
+  }
+  // 使用和表單一致的文字顯示連線及提權設定。
+  function display(key, value) {
+    if (key === 'jumps') return (value || []).map(id => reference('jumps', id)).join(' → ') || '直連';
+    if (key === 'sudo') return value ? '啟用' : '停用';
+    if (key === 'credentialId' || key === 'sudoCredentialId') return value ? reference('credentials', value) : '無';
+    return String(value ?? '—');
+  }
+  return Object.entries(fields).filter(([key]) => !before || JSON.stringify(before[key]) !== JSON.stringify(after[key]))
+    .map(([key, label]) => ({ label, before: before ? display(key, before[key]) : null, after: display(key, after[key]) }));
+}
+
+// 在記憶體驗證匯入資料，產生預覽與可一次儲存的主機清單。
+export async function planHostImport(config, user, records) {
+  if (user.role !== 'admin') throw new InputError('權限不足。', 403);
+  if (!Array.isArray(records) || !records.length || records.length > 100) throw new InputError('請提供 1 至 100 筆主機設定。');
+  const suppliedIds = records.flatMap(row => row?.id === undefined || row.id === '' ? [] : [row.id]);
+  const revision = createHash('sha256').update(JSON.stringify([
+    records, config.hosts, config.environments, config.jumps, config.credentials,
+  ])).digest('hex');
+  const stagedConfig = { ...config, hosts: [...config.hosts] };
+  const staged = {
+    configuration: async () => stagedConfig, transaction: async operation => operation(),
+    save: async (kind, value) => { stagedConfig[kind] = value; },
+  };
+  const rows = [];
+  for (const [index, row] of records.entries()) {
+    const preview = { row: index + 1, id: typeof row?.id === 'string' ? row.id : '',
+      name: typeof row?.name === 'string' ? row.name : '', changes: [] };
+    try {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new InputError('請提供主機設定物件。');
+      if (row.id !== undefined && row.id !== '' &&
+          (typeof row.id !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(row.id) ||
+          (row.id === 'new' && !find(config.hosts, row.id)) || suppliedIds.filter(id => id === row.id).length > 1)) {
+        throw new InputError('主機 ID 無效或重複。');
+      }
+      const missing = [];
+      if (typeof row.credentialId === 'string' && row.credentialId && !find(config.credentials, row.credentialId)) missing.push('SSH 登入資料 ' + row.credentialId);
+      if (row.sudo === true && typeof row.sudoCredentialId === 'string' && row.sudoCredentialId &&
+          !find(config.credentials, row.sudoCredentialId)) missing.push('sudo 密碼 ' + row.sudoCredentialId);
+      if (Array.isArray(row.jumps)) {
+        for (const id of row.jumps) if (typeof id === 'string' && !find(config.jumps, id)) missing.push('跳板 ' + id);
+      }
+      if (missing.length) throw new InputError('找不到引用的設定：' + missing.join('、') + '。');
+      const old = find(config.hosts, row.id);
+      const { id } = await saveEntity(staged, user, 'hosts', row, old?.id);
+      const saved = find(stagedConfig.hosts, id);
+      if (!old && row.id) saved.id = row.id;
+      preview.name = saved.name;
+      preview.changes = hostImportChanges(config, old, saved);
+      preview.action = !old ? 'create' : preview.changes.length ? 'update' : 'unchanged';
+      if (preview.action === 'unchanged') stagedConfig.hosts = stagedConfig.hosts.map(host => host.id === id ? old : host);
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      preview.action = 'invalid';
+      preview.error = error.message;
+    }
+    rows.push(preview);
+  }
+  const valid = rows.every(row => row.action !== 'invalid');
+  return { rows, valid, revision, hosts: stagedConfig.hosts };
+}
+
+// 展開主機或服務群組，逐一確認帳號能否使用。
+function runTargets(config, user, input) {
   if (user.role === 'viewer') throw new InputError('此帳號只有查看權限。', 403);
   const target = choice(input.target, ['host', 'service'], '目標類型');
   const group = input.groupId ? find(config.groups, input.groupId) : null;
@@ -271,18 +385,55 @@ export function resolveRun(config, user, input) {
     if (!record || !host || !canView(user, host.env)) throw new InputError('批次包含未授權的目標，未派送任何檢查。', 403);
     return { record, host };
   });
+  return { target, candidates };
+}
+
+// 檢查模板的發布、環境及提權條件，供選單與派送共用。
+function templateIssue(template, target, candidates, user) {
+  if (!template?.published || template.target !== target) {
+    return new InputError('命令或命令群包含未發布的模板。');
+  }
+  if (template.elevated && user.role !== 'admin' && !user.elevated) {
+    return new InputError('目前帳號沒有 sudo 提權權限。', 403);
+  }
+  if (candidates.some(({ host }) => template.envs.length && !template.envs.includes(host.env))) {
+    return new InputError('命令尚未開放給部分目標環境。', 403);
+  }
+  if (template.elevated && candidates.some(({ host }) => !host.sudo)) {
+    return new InputError('部分目標主機尚未開啟 sudo 提權。', 403);
+  }
+}
+
+// 列出目前目標可執行的命令與命令群。
+export function runOptions(config, user, input) {
+  const { target, candidates } = runTargets(config, user, input);
+  const options = [];
+  const reasons = new Set();
+  for (const template of config.templates.filter(item => item.target === target && item.published)) {
+    const issue = templateIssue(template, target, candidates, user);
+    if (issue) reasons.add(issue.message);
+    else options.push({ type: 'template', id: template.id, name: template.name, elevated: template.elevated });
+  }
+  for (const suite of config.suites.filter(item => item.target === target)) {
+    const templates = suite.templates.map(id => find(config.templates, id));
+    const issue = templates.map(template => templateIssue(template, target, candidates, user)).find(Boolean);
+    if (issue) reasons.add(issue.message);
+    else if (templates.length) options.push({ type: 'suite', id: suite.id, name: suite.name,
+      elevated: templates.some(template => template.elevated) });
+  }
+  return { options, reasons: [...reasons] };
+}
+
+// 驗證指定命令能對所有目標執行，有越權就拒絕整批。
+export function resolveRun(config, user, input) {
+  const { target, candidates } = runTargets(config, user, input);
   const suite = input.suiteId ? find(config.suites, input.suiteId) : null;
-  if (input.suiteId && (!suite || suite.target !== target)) throw new InputError('命令群與目標類型不符。');
+  if (input.suiteId && (!suite?.templates.length || suite.target !== target)) throw new InputError('請選擇有模板且符合目標類型的命令群。');
   const templates = (suite?.templates || [input.templateId]).map(id => find(config.templates, id));
 
   for (const template of templates) {
-    if (!template || !template.published || template.target !== target) throw new InputError('請選擇已發布且符合目標類型的命令。');
-    for (const { host } of candidates) {
-      if (template.envs.length && !template.envs.includes(host.env)) throw new InputError('命令尚未開放給部分目標環境。', 403);
-      if (template.elevated && (!host.sudo || (user.role !== 'admin' && !user.elevated))) {
-        throw new InputError('部分目標未設定提權，或目前帳號缺少提權權限。', 403);
-      }
-    }
+    const issue = templateIssue(template, target, candidates, user);
+    if (issue) throw issue;
   }
   return { target, candidates, templates };
 }

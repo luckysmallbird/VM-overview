@@ -4,12 +4,24 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
-import { canView, deleteCredential, hostFor, resolveRun, saveEntity, sshTestTarget, visibleConfiguration } from './config.js';
+import { canView, deleteEntity, hostFor, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
+  visibleConfiguration } from './config.js';
 import { ExecutionError, execute, parseOutput, testSsh } from './execute.js';
 
 const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
 const sessionDuration = 8 * 60 * 60 * 1000;
 const batchLimit = 4;
+
+// 標記中斷的批次，以及還沒執行或尚未完成的目標。
+function failRun(run, message) {
+  run.status = 'failed';
+  run.message = message;
+  run.finishedAt = new Date().toISOString();
+  for (const result of run.results) {
+    if (result.status === 'queued') result.status = 'skipped';
+    if (result.status === 'running') result.status = 'interrupted';
+  }
+}
 
 // 建立網站、API 路由、登入工作階段與查詢佇列。
 export function createApp({ store = createStore(), executor = execute } = {}) {
@@ -87,16 +99,17 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json({ user: { id, username, role, elevated }, ...visibleConfiguration(config, req.account) });
   });
 
-  // 讓管理員取得單一 SSH 端點的指紋，或用已確認的指紋測試登入。
+  // 讓管理員取得指紋、測試 SSH 登入或 sudo 提權。
   app.post('/api/ssh/:step', async (req, res) => {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
     const { step } = req.params;
-    if (step !== 'fingerprint' && step !== 'test') throw new InputError('找不到這個測試步驟。', 404);
+    if (!['fingerprint', 'test', 'sudo'].includes(step)) throw new InputError('找不到這個測試步驟。', 404);
     const discover = step === 'fingerprint';
+    const elevated = step === 'sudo';
     const config = await store.configuration();
-    const target = sshTestTarget(req.body, config, discover);
+    const target = sshTestTarget(req.body, config, discover, elevated);
     try {
-      res.json(await testSsh(store, config, target, discover));
+      res.json(await testSsh(store, config, target, discover, elevated));
     } catch (error) {
       throw new InputError(error instanceof ExecutionError ? error.message : '無法測試 SSH 連線。請確認登入資料及主機設定。');
     }
@@ -137,28 +150,25 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.attachment('hosts.json').json(await store.read('hosts'));
   });
 
-  // 在記憶體驗證整批主機設定，成功後一次寫入 JSON。
+  // 預覽主機匯入內容，驗證整批資料但不寫入。
+  app.post('/api/hosts/import/preview', async (req, res) => {
+    const { rows, valid, revision } = await planHostImport(await store.configuration(), req.account, req.body);
+    res.json({ rows, valid, revision });
+  });
+
+  // 確認預覽後重新驗證，設定有變動時要求重新預覽。
   app.post('/api/hosts/import', async (req, res) => {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
-    const records = req.body;
-    if (!Array.isArray(records) || !records.length || records.length > 100) throw new InputError('請提供 1 至 100 筆主機設定。');
-    const ids = records.flatMap(record => record?.id === undefined || record.id === '' ? [] : [record.id]);
-    if (ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(id)) || new Set(ids).size !== ids.length) {
-      throw new InputError('主機 ID 無效或重複。');
-    }
-
+    const { records, revision } = req.body || {};
+    if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)) throw new InputError('請先預覽匯入內容。');
     await store.transaction(async () => {
       const config = await store.configuration();
-      const staged = {
-        configuration: async () => config, transaction: async operation => operation(),
-        save: async (kind, value) => { config[kind] = value; },
-      };
-      for (const row of records) {
-        const id = config.hosts.some(host => host.id === row?.id) ? row.id : undefined;
-        const { id: saved } = await saveEntity(staged, req.account, 'hosts', row, id);
-        if (!id && row.id) config.hosts.find(host => host.id === saved).id = row.id;
-      }
-      await store.save('hosts', config.hosts);
+      const account = config.users.find(user => user.id === req.account.id && user.active);
+      if (account?.role !== 'admin') throw new InputError('權限不足。', 403);
+      const plan = await planHostImport(config, account, records);
+      if (plan.revision !== revision) throw new InputError('匯入內容或相關設定已變動，請重新預覽。', 409);
+      if (!plan.valid) throw new InputError('匯入資料仍有錯誤，請修正後重新預覽。');
+      if (plan.rows.some(row => row.action !== 'unchanged')) await store.save('hosts', plan.hosts);
     });
     res.json({ ok: true, count: records.length });
   });
@@ -174,21 +184,34 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json(saved);
   });
 
-  // 刪除未被主機或跳板使用的登入資料。
-  app.delete('/api/config/credentials/:id', async (req, res) => {
-    await deleteCredential(store, req.account, req.params.id);
+  // 刪除有權管理且沒有其他設定引用的資料。
+  app.delete('/api/config/:kind/:id', async (req, res) => {
+    await deleteEntity(store, req.account, req.params.kind, req.params.id);
     res.json({ ok: true });
   });
 
-  // 依目標當時與目前的環境權限篩選執行結果。
+  // 依環境篩選結果，並只向有權查看的使用者提供提權輸出。
   function visibleRun(run, user, config) {
-    const results = run.results.filter(result => {
+    const { submittedById, results: recorded, ...summary } = run;
+    const admin = user.role === 'admin';
+    const mayReadElevated = admin || (user.role === 'dev' && user.elevated && submittedById === user.id);
+    const results = recorded.filter(result => {
       const currentHost = hostFor(config, run.target, config[run.target === 'host' ? 'hosts' : 'services']
         .find(record => record.id === result.targetId));
-      return user.role === 'admin' || (currentHost && canView(user, result.env) && canView(user, currentHost.env));
+      return admin || (currentHost && canView(user, result.env) && canView(user, currentHost.env));
+    }).map(result => {
+      const status = run.status === 'failed' && result.status === 'queued' ? 'skipped' : result.status;
+      const steps = result.steps.map(step => step.elevated && !mayReadElevated
+        ? { name: 'sudo 提權結果', status: 'restricted', checkedAt: step.checkedAt }
+        : step);
+      return { ...result, status, steps };
     });
-    if (!results.length && user.role !== 'admin') return null;
-    return { ...run, results, resultsCount: results.length };
+    if (!results.length && !admin) return null;
+    const counts = { success: 0, attention: 0, skipped: 0, interrupted: 0, queued: 0, running: 0 };
+    for (const result of results) {
+      if (Object.hasOwn(counts, result.status)) counts[result.status] += 1;
+    }
+    return { ...summary, results, resultsCount: results.length, counts };
   }
 
   // 列出使用者有權查看的執行紀錄摘要。
@@ -230,7 +253,10 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       const { candidates, templates } = selected;
       for (let offset = 0; offset < candidates.length; offset += batchLimit) {
         const batch = candidates.slice(offset, offset + batchLimit);
-        await Promise.all(batch.map(async (candidate, index) => {
+        await updateRun(id, run => {
+          for (let index = 0; index < batch.length; index += 1) run.results[offset + index].status = 'running';
+        });
+        const completed = await Promise.allSettled(batch.map(async (candidate, index) => {
           const steps = [];
           for (const template of templates) {
             const result = await executor(store, config, candidate, template);
@@ -241,14 +267,12 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
             run.results[offset + index].status = steps.every(step => step.status === 'success') ? 'success' : 'attention';
           });
         }));
+        const failure = completed.find(item => item.status === 'rejected');
+        if (failure) throw failure.reason;
       }
       await updateRun(id, run => { run.status = 'completed'; run.finishedAt = new Date().toISOString(); });
     } catch (error) {
-      await updateRun(id, run => {
-        run.status = 'failed';
-        run.message = error instanceof InputError ? error.message : '無法完成這次執行。';
-        run.finishedAt = new Date().toISOString();
-      });
+      await updateRun(id, run => failRun(run, error instanceof InputError ? error.message : '無法完成這次執行。'));
     }
   }
 
@@ -260,6 +284,11 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     });
   }
 
+  // 依目標回傳可執行選項，不建立執行紀錄。
+  app.post('/api/runs/options', async (req, res) => {
+    res.json(runOptions(await store.configuration(), req.account, req.body || {}));
+  });
+
   // 驗證查詢目標，建立新的執行紀錄並加入佇列。
   app.post('/api/runs', async (req, res) => {
     if (pending.size >= 20) throw new InputError('查詢佇列已滿，請稍後再試。', 429);
@@ -267,7 +296,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const config = await store.configuration();
     const selected = resolveRun(config, req.account, request);
     const run = {
-      id: randomUUID(), target: selected.target, submittedBy: req.account.username, status: 'queued',
+      id: randomUUID(), target: selected.target, submittedBy: req.account.username, submittedById: req.account.id, status: 'queued',
       createdAt: new Date().toISOString(),
       results: selected.candidates.map(({ record, host }) => ({
         targetId: record.id, name: record.name, hostName: host.name, env: host.env, status: 'queued', steps: [],
@@ -310,9 +339,7 @@ async function start() {
     const unfinished = runs.filter(run => ['queued', 'running'].includes(run.status));
     if (!unfinished.length) return;
     for (const run of unfinished) {
-      run.status = 'failed';
-      run.message = '執行因應用程式停止而中斷。';
-      run.finishedAt = new Date().toISOString();
+      failRun(run, '執行因應用程式停止而中斷。');
     }
     await store.save('runs', runs);
   });

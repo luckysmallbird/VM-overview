@@ -12,7 +12,8 @@ const managementSections = [
 ];
 const statusNames = {
   queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
-  attention: '需留意', unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
+  attention: '有異常', skipped: '未執行', interrupted: '執行中斷', restricted: '無權查看',
+  unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
   'host-key': '主機指紋不符', authentication: 'SSH 登入失敗',
   configuration: '設定錯誤', command: '命令失敗', privilege: '提權失敗', parse: '解析失敗',
   'output-limit': '輸出超過上限', error: '執行失敗',
@@ -111,13 +112,13 @@ function layout(page) {
 }
 
 // 顯示登入表單並處理登入結果。
-function loginPage(message = '') {
+function loginPage(message = '', warning = true) {
   root.innerHTML = '<main class="login-wrap"><section class="login-card panel panel-body">' + brand() +
     '<h1>登入</h1><p class="muted">使用帳號查看主機與服務。</p>' + banner +
     '<form id="login"><label class="field"><span>帳號</span><input class="form-control" name="username" autocomplete="username" required></label>' +
     '<label class="field"><span>密碼</span><input class="form-control" name="password" type="password" autocomplete="current-password" required></label>' +
     button('登入') + '</form></section></main>';
-  alert(root, message);
+  alert(root, message, warning);
   root.querySelector('#login').addEventListener('submit', async event => {
     event.preventDefault();
     const submit = event.submitter;
@@ -152,7 +153,8 @@ function overview(main) {
       rows.push([anchor(path('hosts', host.id), host.name), envBadge(host.env), '<div class="pills">' + (labels || '—') + '</div>']);
     }
     listing.innerHTML = rows.length ? table(['主機', '環境', '部署的服務'], rows)
-      : blank(query ? '找不到符合的主機或服務' : '目前沒有可查看的主機', admin() && !query ? '可從管理頁新增憑證、主機與服務。' : '');
+      : blank(query ? '找不到符合的主機或服務' : '目前沒有可查看的主機') +
+        (admin() && !query ? '<div class="panel-body">' + action(path('manage', 'hosts', 'new'), '新增主機') + '</div>' : '');
   }
   draw();
   search.addEventListener('input', draw);
@@ -173,33 +175,85 @@ function attachSubmit(form, handler) {
 
 // 建立手動查詢表單，讓使用者選擇目標與命令。
 function runForm(container, target, record) {
-  if (!allowedToRun()) return;
+  if (!allowedToRun()) {
+    container.insertAdjacentHTML('beforeend', panel('<p class="muted">此帳號可查看既有結果。執行查詢需要操作權限。</p>'));
+    return;
+  }
   const key = target === 'host' ? 'hosts' : 'services';
   const groups = config.groups.filter(group => group.target === target);
   const choices = record ? [[record.id, record.name]] : config[key].map(item =>
     [item.id, item.name + ' · ' + (target === 'host' ? item.env : hostFor(item)?.name)]);
-  const presets = config.templates.filter(item => item.target === target && item.published !== false)
-    .map(item => ['template:' + item.id, item.name + (item.elevated ? '（sudo）' : '')]);
-  for (const suite of config.suites.filter(item => item.target === target)) presets.push(['suite:' + suite.id, suite.name + '（命令群）']);
-  if (!choices.length || !presets.length) return;
+  if (!choices.length) {
+    container.insertAdjacentHTML('beforeend', panel('<p class="muted">目前沒有可執行的' + targets[target] + '。</p>' +
+      (admin() ? action(path('manage', key, 'new'), '新增' + targets[target]) : '')));
+    return;
+  }
   container.insertAdjacentHTML('beforeend', panel(
     '<h2 class="panel-title">' + (target === 'host' ? '查詢主機' : '檢查服務') + '</h2><form id="run-form">' + banner +
     '<div class="form-grid form-actions">' + select('selection', '執行目標', [
       ...choices.map(([id, name]) => ['single:' + id, name]),
       ...(!record ? groups.map(group => ['group:' + group.id, group.name + '（群組）']) : []),
     ], record ? 'single:' + record.id : '', false) +
-    select('preset', '命令模板或命令群', presets, presets.length === 1 ? presets[0][0] : '') +
-    '</div><div class="form-actions">' + button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
-  attachSubmit(container.querySelector('#run-form'), async data => {
-    // 拆開選項中的類型與 ID。
-    const split = value => [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
-    const [selection, id] = split(data.selection);
-    const [preset, command] = split(data.preset);
-    const response = await api('runs', 'POST', {
-      target, ...(selection === 'group' ? { groupId: id } : { ids: [id] }),
-      ...(preset === 'suite' ? { suiteId: command } : { templateId: command }),
-    });
-    location.hash = path('runs', response.id);
+    select('preset', '命令模板或命令群', []) +
+    '<p class="full muted" data-run-help role="status"></p></div><div class="form-actions">' +
+    button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
+  const form = container.querySelector('#run-form');
+  const selection = form.elements.selection;
+  const preset = form.elements.preset;
+  const submit = form.querySelector('button[type="submit"]');
+  const help = form.querySelector('[data-run-help]');
+  let version = 0;
+  // 拆開下拉選項中的類型與 ID。
+  const split = value => [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
+  // 將個別目標或群組轉成查詢 API 的格式。
+  function requested(value) {
+    const [mode, id] = split(value);
+    return { target, ...(mode === 'group' ? { groupId: id } : { ids: [id] }) };
+  }
+  // 依所選目標向後端取得可執行的選項，排除已過期的回應。
+  async function loadOptions() {
+    const request = ++version;
+    preset.innerHTML = option('', '請選擇', '');
+    preset.disabled = true;
+    submit.disabled = true;
+    alert(form, '');
+    if (!selection.value) {
+      help.textContent = '先選擇單一目標或已儲存的群組。';
+      return;
+    }
+    help.textContent = '正在載入可用命令…';
+    try {
+      const { options: available, reasons } = await api('runs/options', 'POST', requested(selection.value));
+      if (request !== version) return;
+      const choices = available.map(item => [item.type + ':' + item.id,
+        item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（sudo）' : '')]);
+      const current = choices.length === 1 ? choices[0][0] : '';
+      preset.innerHTML = option('', '請選擇', current) + options(choices, current);
+      preset.disabled = !choices.length;
+      submit.disabled = !current;
+      help.textContent = choices.length
+        ? reasons.join(' ')
+        : '此目標沒有可執行的命令。' + (reasons.length ? reasons.join(' ') : '請確認管理員已發布適用的模板。');
+    } catch (error) {
+      if (request !== version) return;
+      help.textContent = '重新選擇目標可再載入命令。';
+      alert(form, error.message);
+    }
+  }
+  selection.addEventListener('change', loadOptions);
+  preset.addEventListener('change', () => { submit.disabled = !preset.value; });
+  void loadOptions();
+  attachSubmit(form, async data => {
+    if (!data.preset) throw new Error('請先選擇可執行的命令。');
+    const [mode, command] = split(data.preset);
+    selection.disabled = preset.disabled = true;
+    try {
+      const response = await api('runs', 'POST', { ...requested(data.selection),
+        ...(mode === 'suite' ? { suiteId: command } : { templateId: command }) });
+      location.hash = path('runs', response.id);
+    } finally {
+      selection.disabled = preset.disabled = false;
+    }
   });
 }
 
@@ -242,31 +296,36 @@ function groupPage(main, target, id) {
     if (!allowedToRun() || !targets[target]) return missing(main);
     return renderEditor(main, 'groups', id, target, path('groups'));
   }
-  main.innerHTML = pageTitle('群組', '儲存常用的主機或服務組合。');
+  main.innerHTML = pageTitle('群組', '儲存常用的主機或服務組合。') + banner;
   for (const type of Object.keys(targets)) {
     const items = config.groups.filter(group => group.target === type);
     main.insertAdjacentHTML('beforeend', '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' +
       targets[type] + '群組</h2>' + (allowedToRun() ? action(path('groups', type, 'new'), '新增群組') : '') + '</header>' +
       table(['名稱', '成員', '操作'], items.map(group => [html(group.name), html(group.members.map(id =>
         byId(type === 'host' ? 'hosts' : 'services', id)?.name || '—').join('、')),
-      (admin() || group.owner === config.user.id) ? action(path('groups', type, group.id), '編輯') : '—'])) + '</section>');
+      allowedToRun() && (admin() || group.owner === config.user.id)
+        ? actionRow(action(path('groups', type, group.id), '編輯') + deleteControl('groups', group)) : '—'])) + '</section>');
   }
+  attachDelete(main, 'groups', () => groupPage(main));
 }
 
-// 在原表單內新增 SSH 登入資料，成功後選用該筆資料。
-function configureSshLogin(form, credentialForm) {
-  const method = form.elements.sshMethod;
-  const selection = form.elements.credentialId;
-  const fields = form.querySelector('[data-ssh-fields]');
-  const add = form.querySelector('[data-add-ssh]');
-  const cancel = form.querySelector('[data-cancel-ssh]');
-  const feedback = form.querySelector('[data-ssh-feedback]');
-  const empty = form.querySelector('[data-ssh-empty]');
+// 在同頁新增 SSH 或 sudo 的登入資料，成功後選用該筆資料。
+function configureCredentialPicker(form, credentialForm, sudo = false) {
+  const picker = form.querySelector(sudo ? '[data-credential-picker="sudo"]' : '[data-credential-picker="ssh"]');
+  const method = form.elements[sudo ? 'sudoMode' : 'sshMethod'];
+  const selection = form.elements[sudo ? 'sudoCredentialId' : 'credentialId'];
+  const fields = picker.querySelector('[data-ssh-fields]');
+  const add = picker.querySelector('[data-add-ssh]');
+  const cancel = picker.querySelector('[data-cancel-ssh]');
+  const feedback = picker.querySelector('[data-ssh-feedback]');
+  const empty = picker.querySelector('[data-ssh-empty]');
   const save = form.querySelector('[data-save-settings]');
   const name = credentialForm.elements.name;
   const password = fields.querySelector('[data-ssh-password]');
   const key = fields.querySelector('[data-ssh-key]');
-  const selections = new Map([[method.value, selection.value]]);
+  // sudo 區塊只有一種可儲存的資料類型。
+  const selectedKind = () => sudo ? 'sudo' : method.value;
+  const selections = new Map([[selectedKind(), selection.value]]);
   const credentials = config.credentials;
   let suggestedName = '';
   method.options[0].disabled = true;
@@ -274,17 +333,23 @@ function configureSshLogin(form, credentialForm) {
   // 只更新自動帶入的名稱，保留使用者自己輸入的內容。
   function updateSuggestedName() {
     const previous = suggestedName;
-    suggestedName = sshCredentialName(form.elements.name.value, form.elements.username.value, method.value);
+    suggestedName = sshCredentialName(form.elements.name.value, form.elements.username.value, selectedKind());
     if (name.value === previous) name.value = suggestedName;
   }
 
   // 依目前方式更新下拉選項，以及新增區塊裡可用的欄位。
   function updateFields() {
-    const choices = sshOptions(credentials, method.value);
-    const selected = selections.get(method.value) || '';
+    const kind = selectedKind();
+    const choices = sshOptions(credentials, kind);
+    const selected = selections.get(kind) || '';
     selection.innerHTML = option('', '請選擇', selected) + options(choices, selected);
     empty.hidden = choices.length > 0;
-    const usesKey = method.value === 'privateKey';
+    if (sudo) {
+      picker.hidden = method.value !== 'password';
+      selection.disabled = picker.hidden;
+      return;
+    }
+    const usesKey = kind === 'privateKey';
     password.hidden = usesKey;
     password.querySelector('input').disabled = usesKey;
     key.hidden = !usesKey;
@@ -295,7 +360,7 @@ function configureSshLogin(form, credentialForm) {
   function showFields(open) {
     fields.hidden = !open;
     fields.disabled = !open;
-    save.disabled = open;
+    save.disabled = Boolean(form.querySelector('[data-ssh-fields]:not([hidden])'));
     add.hidden = open;
     add.setAttribute('aria-expanded', String(open));
     alert(fields, '');
@@ -320,7 +385,8 @@ function configureSshLogin(form, credentialForm) {
   method.addEventListener('change', () => {
     const draftName = name.value;
     credentialForm.reset();
-    if (!fields.hidden) {
+    if (sudo && method.value !== 'password' && !fields.hidden) showFields(false);
+    else if (!fields.hidden) {
       name.value = draftName;
       updateSuggestedName();
     }
@@ -329,13 +395,13 @@ function configureSshLogin(form, credentialForm) {
     updateFields();
   });
   selection.addEventListener('change', () => {
-    selections.set(method.value, selection.value);
+    selections.set(selectedKind(), selection.value);
     feedback.hidden = true;
   });
   credentialForm.addEventListener('submit', async event => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(credentialForm));
-    const kind = method.value;
+    const kind = selectedKind();
     const submit = fields.querySelector('button[type="submit"]');
     submit.disabled = true;
     cancel.disabled = true;
@@ -347,7 +413,8 @@ function configureSshLogin(form, credentialForm) {
       const { id, createdAt } = await api('config/credentials', 'POST', { ...data, kind });
       const record = { id, name: data.name.trim(), kind, createdAt };
       credentials.push(record);
-      if (config?.credentials && config.credentials !== credentials) config.credentials.push(record);
+      if (config?.credentials && config.credentials !== credentials &&
+          !config.credentials.some(item => item.id === id)) config.credentials.push(record);
       selections.set(kind, id);
       showFields(false);
       updateFields();
@@ -360,7 +427,7 @@ function configureSshLogin(form, credentialForm) {
       submit.disabled = false;
       cancel.disabled = false;
       method.disabled = false;
-      selection.disabled = false;
+      selection.disabled = sudo && method.value !== 'password';
       if (saved) {
         selection.dispatchEvent(new Event('change', { bubbles: true }));
         feedback.hidden = false;
@@ -487,19 +554,133 @@ function configureSshTest(form, kind) {
   };
 }
 
+// 將提權選項轉成主機設定使用的欄位。
+function applySudoMode(data) {
+  data.sudo = data.sudoMode !== 'off';
+  if (data.sudoMode !== 'password') data.sudoCredentialId = '';
+  else if (!data.sudoCredentialId) throw new Error('請先選擇或新增 sudo 密碼。');
+  delete data.sudoMode;
+}
+
+// 使用已確認的主機指紋獨立測試 sudo，避免顯示過期結果。
+function configureSudoTest(form, verifySsh) {
+  const section = form.querySelector('[data-sudo-settings]');
+  const button = section.querySelector('[data-test-sudo]');
+  const status = section.querySelector('[data-sudo-status]');
+  const feedback = section.querySelector('[data-sudo-feedback]');
+  let pending = false;
+  // 辨識會影響提權測試的 SSH 路徑、登入與 sudo 欄位。
+  const signature = () => {
+    const data = formValue(form);
+    return JSON.stringify([data.host, data.port, data.jumps, data.username, data.credentialId,
+      data.fingerprint, data.sudoMode, data.sudoCredentialId]);
+  };
+  let current = signature();
+  // 更新按鈕可用狀態，連線資料有變更時清除先前結果。
+  function sync() {
+    button.disabled = pending || form.elements.sudoMode.value === 'off';
+    const updated = signature();
+    if (updated === current) return;
+    current = updated;
+    status.hidden = true;
+    alert(feedback, '');
+  }
+  form.addEventListener('input', sync);
+  form.addEventListener('change', sync);
+  form.addEventListener('click', sync);
+  button.addEventListener('click', async () => {
+    if (pending) return;
+    const data = formValue(form);
+    const atStart = signature();
+    alert(feedback, '');
+    try {
+      if (!data.username?.trim() || !data.credentialId) throw new Error('請先填寫 SSH 登入帳號並選擇登入資料。');
+      verifySsh(data);
+      applySudoMode(data);
+      pending = true;
+      sync();
+      status.hidden = false;
+      status.textContent = '正在測試 sudo 提權…';
+      await api('ssh/sudo', 'POST', { kind: 'hosts', ...data });
+      if (signature() === atStart) status.textContent = 'sudo 提權成功，請儲存主機設定。';
+    } catch (error) {
+      if (signature() === atStart) {
+        status.hidden = true;
+        alert(feedback, error.message);
+      }
+    } finally {
+      pending = false;
+      sync();
+    }
+  });
+  sync();
+}
+
+// 依服務檢查方式顯示對應的欄名、範例與連線位置。
+function configureServiceEditor(form) {
+  const method = form.elements.check;
+  const address = form.elements.address;
+  const label = address.closest('label').querySelector('span');
+  const help = form.querySelector('#service-check-help');
+  address.setAttribute('aria-describedby', help.id);
+  // 切換服務檢查方式的輸入格式與說明。
+  function update() {
+    const http = method.value === 'http';
+    label.textContent = http ? 'HTTP(S) 健康檢查網址' : 'systemd 單元名稱';
+    address.placeholder = http ? 'http://web.internal:8080/health' : 'nginx.service';
+    address.type = http ? 'url' : 'text';
+    help.textContent = http
+      ? '網站伺服器會直接連到這個網址。HTTP 2xx 表示健康，重新導向與其他狀態會顯示異常。'
+      : '網站透過所選主機的 SSH 路徑查詢 systemd。請填入服務單元名稱，例如 nginx.service。';
+  }
+  method.addEventListener('change', update);
+  update();
+}
+
+// 依角色說明權限，並顯示該角色需要的欄位。
+function configureUserEditor(form) {
+  const role = form.elements.role;
+  const environments = form.querySelector('[data-roster="envs"]');
+  const elevated = form.elements.elevated.closest('label');
+  const help = form.querySelector('[data-role-help]');
+  // 更新角色的權限說明與專用設定。
+  function update() {
+    environments.hidden = role.value !== 'viewer';
+    elevated.hidden = role.value !== 'dev';
+    help.textContent = {
+      admin: '管理員可查看和操作所有環境，也能管理帳號與設定。',
+      dev: 'DEV 操作者可查看 DEV、執行已開放的查詢。需要執行 sudo 命令時，請另外授權提權。',
+      viewer: '檢視者可以查看選定環境。請至少選擇一個環境，再啟用帳號。',
+    }[role.value] || '';
+  }
+  role.addEventListener('change', update);
+  update();
+}
+
 // 顯示設定表單，處理儲存以及模板解析預覽。
 function renderEditor(main, kind, id, target, back) {
   const item = id === 'new' ? {} : byId(kind, id);
   if (!item || (kind === 'groups' && id !== 'new' && !admin() && item.owner !== config.user.id)) return missing(main);
+  if (kind === 'services' && !config.hosts.length) {
+    main.innerHTML = pageTitle('新增服務', '請先建立服務所在的主機。') + action(path('manage', 'hosts', 'new'), '新增主機');
+    return;
+  }
   const supportsSsh = kind === 'hosts' || kind === 'jumps';
   main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (kind === 'groups' ? targets[target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
     panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
       '</div><div class="form-actions actions"><button type="submit" class="btn btn-primary" data-save-settings>儲存</button>' +
-      action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : ''));
+      action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : '') +
+      (kind === 'hosts' ? '<form id="sudo-credential-form"></form>' : ''));
   const form = main.querySelector('#editor');
   configureRoster(form);
-  if (supportsSsh) configureSshLogin(form, main.querySelector('#ssh-credential-form'));
+  if (supportsSsh) configureCredentialPicker(form, main.querySelector('#ssh-credential-form'));
   const verifySsh = supportsSsh ? configureSshTest(form, kind) : null;
+  if (kind === 'hosts') {
+    configureCredentialPicker(form, main.querySelector('#sudo-credential-form'), true);
+    configureSudoTest(form, verifySsh);
+  }
+  if (kind === 'services') configureServiceEditor(form);
+  if (kind === 'users') configureUserEditor(form);
   if (kind === 'credentials') {
     const type = form.elements.kind;
     const keyField = form.querySelector('[data-secret="privateKey"]');
@@ -527,9 +708,16 @@ function renderEditor(main, kind, id, target, back) {
   });
   attachSubmit(form, async data => {
     verifySsh?.(data);
+    if (kind === 'hosts') applySudoMode(data);
     delete data.sample;
     delete data.sshMethod;
+    const changedOwnPassword = kind === 'users' && id === config.user.id && Boolean(data.password);
     await api('config/' + kind + (id === 'new' ? '' : '/' + encodeURIComponent(id)), id === 'new' ? 'POST' : 'PUT', data);
+    if (changedOwnPassword) {
+      config = null;
+      loginPage('密碼已更新，請使用新密碼重新登入。', false);
+      return;
+    }
     config = await api('config');
     location.hash = back;
   });
@@ -542,22 +730,68 @@ function managementLink(section, label, current) {
     '"' + (selected ? ' aria-current="page"' : '') + '>' + html(label) + '</a>';
 }
 
+// 顯示使用中的關聯，或提供可刪除項目的操作按鈕。
+function deleteControl(kind, item) {
+  const references = kind === 'credentials' ? item.references : config.references?.[kind]?.[item.id];
+  if (references?.length) {
+    if (kind === 'credentials') return '<span class="muted">使用中</span>';
+    return '<details><summary>使用中（' + references.length + '）</summary>' + references.map(({ target, id, name }) => {
+      const url = target === 'groups' ? path('groups', byId('groups', id)?.target, id) : path('manage', target, id);
+      return '<div>' + anchor(url, names[target] + ' ' + name) + '</div>';
+    }).join('') + '</details>';
+  }
+  return '<button type="button" class="btn btn-outline-secondary" data-delete-id="' + html(item.id) +
+    '" aria-label="' + html('刪除 ' + item.name) + '">刪除</button>';
+}
+
+// 確認刪除、更新設定清單，並顯示後端的引用檢查結果。
+function attachDelete(main, kind, redraw) {
+  let deleting = false;
+  main.querySelectorAll('[data-delete-id]').forEach(control => control.addEventListener('click', async () => {
+    if (deleting) return;
+    const item = byId(kind, control.dataset.deleteId);
+    if (!item || !window.confirm('確定要刪除「' + item.name + '」？此操作會移除設定，歷史執行紀錄會保留。')) return;
+    deleting = true;
+    control.disabled = true;
+    alert(main, '');
+    try {
+      await api('config/' + kind + '/' + encodeURIComponent(item.id), 'DELETE');
+      config = await api('config');
+      if (main.isConnected) {
+        redraw();
+        alert(main, '已刪除「' + item.name + '」。', false);
+      }
+    } catch (error) {
+      if (main.isConnected) alert(main, error.message);
+    } finally {
+      deleting = false;
+      control.disabled = false;
+    }
+  }));
+}
+
 // 顯示管理清單及對應的新增、編輯操作。
 function managementList(main, section) {
   const targeted = section === 'templates' || section === 'suites';
-  const detailLabel = targeted ? '目標類型' : section === 'users' ? '角色' : section === 'hosts' ? '環境'
+  const detailLabel = section === 'templates' ? '目標與發布狀態' : targeted ? '目標類型'
+    : section === 'users' ? '角色與狀態' : section === 'hosts' ? '環境'
     : section === 'services' ? '所在主機' : '位址';
   const rows = config[section].map(item => {
-    const detail = targeted ? targets[item.target] : item.role || item.env ||
+    let detail = targeted ? targets[item.target] : item.role || item.env ||
       (section === 'services' ? hostFor(item)?.name : item.host);
-    return [html(item.name || item.username), html(detail || '—'), action(path('manage', section, item.id), '編輯')];
+    if (section === 'templates') detail += item.published ? ' · 已發布' : ' · 草稿';
+    if (section === 'users') detail += item.active ? ' · 已啟用' : ' · 已停用';
+    const remove = section === 'users' ? '' : deleteControl(section, item);
+    return [html(item.name || item.username), html(detail || '—'), actionRow(action(path('manage', section, item.id), '編輯') + remove)];
   });
   const additions = targeted ? Object.keys(targets).map(target =>
     action(path('manage', section, 'new', target), '新增' + targets[target] + names[section])).join('')
     : action(path('manage', section, 'new'), '新增' + names[section]);
   main.insertAdjacentHTML('beforeend',
-    '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</header>' +
+    '<section class="panel"><header class="panel-body"><div class="tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</div>' + banner +
+    (section === 'users' ? '' : '<p class="muted">使用中的資料須先移除或更換相關設定，才能刪除。</p>') + '</header>' +
     table(['名稱', detailLabel, '操作'], rows) + '</section>');
+  if (section !== 'users') attachDelete(main, section, () => management(main, section));
 }
 
 // 顯示共用登入資料的用途與帳號，提供未使用資料的刪除操作。
@@ -566,9 +800,7 @@ function credentialManagement(main) {
     const references = credential.references || [];
     const usage = references.map(({ target, id, name, username }) =>
       '<div>' + anchor(path('manage', target, id), names[target] + ' ' + name) + ' · ' + html(username || '帳號未設定') + '</div>').join('');
-    const remove = references.length ? '<span class="muted">使用中</span>'
-      : '<button type="button" class="btn btn-outline-secondary" data-delete-credential="' + html(credential.id) +
-        '" aria-label="' + html('刪除 ' + credential.name) + '">刪除</button>';
+    const remove = deleteControl('credentials', credential);
     const created = credential.createdAt
       ? '<time datetime="' + html(credential.createdAt) + '">' + html(date(credential.createdAt)) + '</time>'
       : '<span class="muted">未記錄</span>';
@@ -579,27 +811,7 @@ function credentialManagement(main) {
     '<header class="panel-body"><div class="tool-row"><h2 class="panel-title">共用登入資料</h2>' +
     action(path('manage', 'credentials', 'new'), '新增登入資料') + '</div>' + banner + '</header>' +
     table(['名稱', '類型', '使用位置與 SSH 帳號', '建立時間', '操作'], rows) + '</section>');
-  const panel = main.querySelector('#credential-management');
-  panel.addEventListener('click', async event => {
-    const control = event.target.closest('[data-delete-credential]');
-    if (!control) return;
-    const credential = byId('credentials', control.dataset.deleteCredential);
-    if (!credential || !window.confirm('確定要刪除「' + credential.name + '」？')) return;
-    control.disabled = true;
-    alert(panel, '');
-    try {
-      await api('config/credentials/' + encodeURIComponent(credential.id), 'DELETE');
-      if (config?.credentials) config.credentials = config.credentials.filter(item => item.id !== credential.id);
-      if (main.isConnected) {
-        management(main, 'credentials');
-        alert(main.querySelector('#credential-management'), '已刪除「' + credential.name + '」。', false);
-      }
-    } catch (error) {
-      alert(panel, error.message);
-    } finally {
-      control.disabled = false;
-    }
-  });
+  attachDelete(main, 'credentials', () => management(main, 'credentials'));
 }
 
 // 顯示現有環境，並提供新增環境的表單。
@@ -616,17 +828,74 @@ function environmentSettings(main) {
   });
 }
 
-// 提供主機 JSON 的匯入和匯出操作。
+// 呈現每筆匯入結果與實際變更，讓使用者確認後再儲存。
+function importPreview(rows) {
+  const labels = { create: '新增', update: '更新', unchanged: '無變更', invalid: '驗證失敗' };
+  const summary = Object.entries(labels).map(([key, label]) => label + ' ' + rows.filter(row => row.action === key).length).join(' · ');
+  const items = rows.map(row => {
+    const changes = row.changes.map(({ label, before, after }) => '<dt>' + html(label) + '</dt><dd>' +
+      (before === null ? '' : html(before) + ' → ') + html(after) + '</dd>').join('');
+    const detail = row.error ? html(row.error) : changes ? '<details' + (row.action === 'update' ? ' open' : '') +
+      '><summary>查看設定（' + row.changes.length + ' 個欄位）</summary><dl class="facts settings-body">' + changes + '</dl></details>' : '—';
+    return [String(row.row), html(row.name || '未命名') + '<div class="muted">' + html(row.id || '自動產生 ID') + '</div>',
+      '<span class="pill status-' + (row.action === 'invalid' ? 'attention' : 'success') + '">' + html(labels[row.action]) + '</span>', detail];
+  });
+  return '<p role="status">' + html(summary) + '</p>' + table(['序號', '主機 / ID', '匯入結果', '設定內容'], items);
+}
+
+// 提供主機 JSON 的匯出、預覽與確認匯入操作。
 function hostJsonSettings(main) {
   main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">主機 JSON</h2><form id="import" class="form-actions">' + banner +
+    '<p class="muted">可先匯出現有主機 JSON 作為範例。第一次使用時，建議先透過主機表單建立並測試一台主機再匯出。每次最多 100 筆，依 ID 更新既有主機，空白或新的 ID 會新增主機。</p>' +
+    '<p class="muted">登入資料、跳板及環境須事先建立。從匯出檔複製所需的 ID 即可引用登入資料與跳板。預覽會驗證設定，SSH 連線可於匯入後個別測試。</p>' +
     '<label class="field"><span>選擇設定檔</span><input class="form-control" type="file" name="file" accept=".json,application/json" required></label><div class="form-actions actions">' +
-    button('匯入') + anchor('/api/hosts/export', '匯出主機 JSON', 'btn btn-outline-secondary') + '</div></form>'));
-  attachSubmit(main.querySelector('#import'), async data => {
-    const records = JSON.parse(await data.file.text());
-    await api('hosts/import', 'POST', records);
-    config = await api('config');
-    main.querySelector('#import').reset();
-    alert(main.querySelector('#import'), '已匯入主機設定。', false);
+    button('預覽匯入') + anchor('/api/hosts/export', '匯出主機 JSON', 'btn btn-outline-secondary') + '</div>' +
+    '<section class="form-actions" data-import-preview hidden><h3 class="panel-title">匯入預覽</h3><div data-import-rows></div>' +
+    '<div class="form-actions"><button type="button" class="btn btn-primary" data-confirm-import disabled>確認匯入</button></div></section></form>'));
+  const form = main.querySelector('#import');
+  const file = form.elements.file;
+  const preview = form.querySelector('[data-import-preview]');
+  const submit = form.querySelector('button[type="submit"]');
+  const confirm = form.querySelector('[data-confirm-import]');
+  let pending;
+  // 更換檔案或重新預覽時，清除先前的確認內容。
+  function clearPreview() {
+    pending = null;
+    preview.hidden = true;
+    confirm.disabled = true;
+  }
+  file.addEventListener('change', () => { clearPreview(); alert(form, ''); });
+  attachSubmit(form, async data => {
+    clearPreview();
+    file.disabled = true;
+    try {
+      let records;
+      try { records = JSON.parse(await data.file.text()); }
+      catch { throw new Error('無法讀取 JSON，請確認檔案格式。'); }
+      const result = await api('hosts/import/preview', 'POST', records);
+      preview.querySelector('[data-import-rows]').innerHTML = importPreview(result.rows);
+      preview.hidden = false;
+      if (result.valid && result.rows.some(row => row.action !== 'unchanged')) {
+        pending = { records, revision: result.revision };
+        confirm.disabled = false;
+      } else alert(form, result.valid ? '所有主機設定皆相同，無需匯入。' : '請修正驗證失敗的項目，再重新預覽。', !result.valid);
+    } finally { file.disabled = false; }
+  });
+  confirm.addEventListener('click', async () => {
+    if (!pending) return;
+    const request = pending;
+    alert(form, '');
+    confirm.disabled = submit.disabled = file.disabled = true;
+    try {
+      const result = await api('hosts/import', 'POST', request);
+      clearPreview();
+      form.reset();
+      config = await api('config');
+      alert(form, '已確認 ' + result.count + ' 筆主機設定。', false);
+    } catch (error) {
+      clearPreview();
+      alert(form, error.message);
+    } finally { submit.disabled = file.disabled = false; }
   });
 }
 
@@ -654,6 +923,7 @@ function management(main, kind, id, type) {
 
 // 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
 function stepDetails(step) {
+  if (step.status === 'restricted') return '<div class="step muted">' + html(step.name) + ' · 僅管理員或有權查看的執行者可讀取。</div>';
   const result = step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
   const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>退出碼 ' + html(step.exitCode) +
     '</p><pre>stdout\n' + html(step.stdout) + '\n\nstderr\n' + html(step.stderr) + '</pre></details>' : '';
@@ -662,21 +932,34 @@ function stepDetails(step) {
     (step.message ? '<p>' + html(step.message) + '</p>' : '') + result + output + '</div>';
 }
 
+// 以目前可查看的目標數量摘要執行結果。
+function runCounts(run) {
+  const labels = { success: '成功', attention: '異常', skipped: '未執行', interrupted: '中斷', queued: '等待', running: '執行中' };
+  return Object.entries(run.counts || {}).filter(([, count]) => count > 0)
+    .map(([key, count]) => labels[key] + ' ' + count).join(' · ') || '—';
+}
+
+// 區分已完成的批次是否還有異常目標。
+function runStatus(run) {
+  return status(run.status === 'completed' && run.counts?.attention ? 'attention' : run.status);
+}
+
 // 顯示執行摘要或明細，並更新尚未完成的結果。
 async function results(main, id) {
   if (!id) {
     const data = await api('runs');
     main.innerHTML = pageTitle('執行結果', '查看已提交的主機與服務檢查。') + '<section class="panel">' +
-      table(['時間', '目標', '提出者', '狀態'], data.map(run => [
+      table(['時間', '目標', '提出者', '狀態', '結果摘要'], data.map(run => [
         anchor(path('runs', run.id), date(run.createdAt)), html(targets[run.target] + ' · ' + run.resultsCount),
-        html(run.submittedBy), status(run.status),
+        html(run.submittedBy), runStatus(run), html(runCounts(run)),
       ])) + '</section>';
     return;
   }
   const run = await api('runs/' + encodeURIComponent(id));
   if (location.hash !== path('runs', id)) return;
   main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
-    panel(actionRow(status(run.status) + action(path('runs'), '回到紀錄')) + (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
+    panel(actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
+      (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
     run.results.map(result => panel('<div class="tool-row"><h2 class="panel-title">' + html(result.name) +
       (run.target === 'service' ? ' · ' + html(result.hostName) : '') + '</h2>' + actionRow(envBadge(result.env) + status(result.status)) +
       '</div><div class="steps">' + result.steps.map(stepDetails).join('') + '</div>')).join('');

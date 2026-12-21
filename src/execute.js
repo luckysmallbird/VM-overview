@@ -192,11 +192,20 @@ async function runSsh(store, config, host, command, elevated, signal) {
   });
 }
 
-// 取得目的地主機指紋，或驗證已確認的 SSH 登入。
-export async function testSsh(store, config, target, discover) {
+// 取得主機指紋、驗證 SSH 登入，或確認 sudo 身分為 root。
+export async function testSsh(store, config, target, discover, elevated = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', 'SSH 連線逾時。請確認位址、埠號及跳板路徑。')), 20000);
   try {
+    if (elevated) {
+      const result = await runSsh(store, config, target, 'id -u', true, controller.signal);
+      if (result.exitCode !== 0 || result.stdout.trim() !== '0') {
+        throw new ExecutionError('privilege', target.sudoCredentialId
+          ? 'sudo 提權失敗。請確認密碼正確，而且 SSH 帳號有權使用 sudo。'
+          : '免密碼 sudo 提權失敗。若主機會要求密碼，請選「使用 sudo 密碼」後再測試。');
+      }
+      return { ok: true };
+    }
     const result = await withSshRoute(store, config, target, controller.signal, () => ({ ok: true }), discover);
     return discover ? { fingerprint: result } : result;
   } finally {
