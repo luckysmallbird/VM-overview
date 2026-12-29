@@ -195,7 +195,7 @@ export function templateSettings(config, input, old) {
   if (mode === 'ssh') {
     settings.command = literal(input.command, 'Shell Script', 16384, true).replace(/\r\n/g, '\n');
     if (!settings.command.trim()) throw new InputError('請輸入 Shell Script。');
-    settings.shell = choice(input.shell ?? 'sh', ['sh', 'bash', 'login'], 'Shell 類型');
+    settings.shell = choice(input.shell ?? 'sh', ['sh', 'bash', 'bash-login', 'login'], 'Shell 類型');
   } else {
     const method = choice(input.method ?? 'GET', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'], 'HTTP 方法');
     const url = string(input.url, 'HTTP 網址', 2048);

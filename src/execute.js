@@ -455,14 +455,16 @@ function targetVariables(candidate, target) {
     ...(target === 'service' ? { 'service.name': record.name, 'service.address': record.address } : {}) };
 }
 
-// 將目標資料以安全的 shell 參數傳入腳本，支援 sh、bash 和登入預設 shell。
+// 將目標資料傳入腳本，只有 Bash 登入環境會主動載入登入設定。
 function shellCommand(candidate, template) {
   const variables = targetVariables(candidate, template.target);
   const names = { 'host.address': 'VM_HOST', 'host.name': 'VM_HOST_NAME', 'host.env': 'VM_ENV',
     'service.name': 'VM_SERVICE_NAME', 'service.address': 'VM_SERVICE_ADDRESS' };
   const exports = Object.entries(variables).map(([key, value]) => 'export ' + names[key] + '=' + shellQuote(String(value ?? ''))).join('\n');
   const script = exports + '\n' + template.command;
-  return template.shell === 'login' ? script : (template.shell === 'bash' ? 'bash' : 'sh') + ' -c ' + shellQuote(script);
+  if (template.shell === 'login') return script;
+  const shells = { sh: 'sh -c', bash: 'bash -c', 'bash-login': 'bash -lc' };
+  return (shells[template.shell] ?? shells.sh) + ' ' + shellQuote(script);
 }
 
 // 代入 HTTP 模板變數，缺少的目標資料會回報設定錯誤。

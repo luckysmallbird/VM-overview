@@ -200,7 +200,8 @@ function templateEditor(config, item, target) {
   return '<section class="full settings-section form-grid"><h2 class="panel-title full">執行方式</h2>' +
     input('name', '模板名稱', item.name) + select('mode', '執行類型', modes, mode) +
     '<fieldset class="full form-grid" data-template-mode="ssh">' +
-    select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
+    select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['bash-login', 'Bash 登入環境（bash -lc）'],
+      ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
     checkbox('elevated', '以 root 身分執行', item.elevated) +
     '<p class="full muted">依各主機的提權設定執行。使用 su root 時，標準輸出和錯誤訊息會合併在 stdout。</p>' +
     '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
