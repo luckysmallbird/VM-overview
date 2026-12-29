@@ -63,11 +63,12 @@ function shellQuote(value) {
 }
 
 // 執行遠端命令並收集 stdout、stderr 與退出碼。
-function collect(client, command, password, signal) {
+function collect(client, command, password, signal, diagnosis) {
   return new Promise((resolve, reject) => {
     const marker = password ? 'VM_SUDO_' + randomBytes(16).toString('hex') : '';
     const invocation = marker ? 'sudo -S -p ' + shellQuote(marker) + ' -- sh -c ' +
       shellQuote('exec </dev/null\n' + command) : command;
+    if (diagnosis) diagnosis.waitingForSudo = true;
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     client.once('end', () => reject(new ExecutionError('connection', 'SSH 連線在取得結果前關閉。')));
     client.exec(invocation, (error, stream) => {
@@ -90,7 +91,9 @@ function collect(client, command, password, signal) {
           stderr += data;
           if (marker && !sent && stderr.includes(marker)) {
             sent = true;
+            if (diagnosis) diagnosis.promptMatched = true;
             stream.end(password + '\n');
+            if (diagnosis) diagnosis.passwordSent = true;
           }
         } else {
           stdout += data;
@@ -101,6 +104,7 @@ function collect(client, command, password, signal) {
       stream.stderr.on('data', data => append(data, true));
       stream.on('error', reject);
       stream.on('close', (exitCode, exitSignal) => {
+        if (diagnosis) diagnosis.waitingForSudo = false;
         if (!Number.isInteger(exitCode)) {
           reject(new ExecutionError('command', exitSignal ? '命令已收到終止訊號。' : 'SSH 未回傳退出碼。'));
           return;
@@ -171,8 +175,9 @@ async function withSshRoute(store, config, host, signal, action, discover = fals
 }
 
 // 依序連過跳板，再執行一般或提權的 SSH 命令。
-async function runSsh(store, config, host, command, elevated, signal) {
+async function runSsh(store, config, host, command, elevated, signal, diagnosis) {
   return withSshRoute(store, config, host, signal, async (client, secrets) => {
+    if (diagnosis) diagnosis.sshConnected = true;
     let sudoPassword;
     if (elevated && host.sudoCredentialId) {
       sudoPassword = secretFor(store, config, host.sudoCredentialId).value;
@@ -181,7 +186,8 @@ async function runSsh(store, config, host, command, elevated, signal) {
     const invocation = elevated && !sudoPassword ? 'sudo -n -- sh -c ' + shellQuote(command) : command;
     try {
       signal.throwIfAborted();
-      const result = await collect(client, invocation, sudoPassword, signal);
+      const result = await collect(client, invocation, sudoPassword, signal, diagnosis);
+      if (diagnosis) return result;
       result.stdout = redact(result.stdout, secrets);
       result.stderr = redact(result.stderr, secrets);
       return result;
@@ -193,20 +199,62 @@ async function runSsh(store, config, host, command, elevated, signal) {
   });
 }
 
+// 依 sudo 的回應提供固定的診斷訊息，避免回傳遠端輸出或密碼。
+function sudoFailure(result, diagnosis, marker) {
+  const message = result.stderr + '\n' + result.stdout;
+  if (/must have a tty|requiretty|a terminal is required|no tty present|no terminal available/i.test(message)) {
+    return '主機要求終端機（TTY）。目前的 sudo 測試未申請終端機。';
+  }
+  if (/not in the sudoers|not allowed to (?:execute|run)|may not run sudo|not permitted to (?:execute|run)|is not allowed to run sudo/i.test(message)) {
+    return '主機的 sudo 規則拒絕此帳號或測試命令（sh -c）。請確認允許的命令範圍。';
+  }
+  if (/incorrect password|sorry, try again|authentication (?:failure|failed)|authentication error/i.test(message)) {
+    return '主機拒絕 sudo 驗證。請確認提權密碼及主機的驗證方式。';
+  }
+  if (result.exitCode === 0) {
+    return result.stdout.includes(marker)
+      ? '測試命令已執行，但未確認身分為 root（UID 0）。'
+      : '命令已結束，但未收到本次測試的身分確認結果。';
+  }
+  if (!diagnosis.usesPassword) return '免密碼 sudo 失敗。請確認主機是否允許免密碼執行這個命令。';
+  if (!diagnosis.promptMatched) return '未收到指定的 sudo 提示，密碼尚未送出。主機可能使用自訂提示或提前拒絕命令。';
+  return 'sudo 已結束，但未能確認提權成功。請檢查主機的 sudo 設定。';
+}
+
+// 只比對本次測試的 UID，避免登入訊息或其他輸出干擾判斷。
+async function testSudo(store, config, target, signal) {
+  const diagnosis = {
+    sshConnected: false, usesPassword: Boolean(target.sudoCredentialId),
+    promptMatched: false, passwordSent: false, exitCode: null,
+  };
+  const marker = 'VM_UID_' + randomBytes(16).toString('hex') + '=';
+  const command = 'uid=$(id -u) || exit 1\nprintf "\\n%s%s\\n" ' + shellQuote(marker) + ' "$uid"';
+  try {
+    const result = await runSsh(store, config, target, command, true, signal, diagnosis);
+    diagnosis.exitCode = result.exitCode;
+    if (result.exitCode === 0 && result.stdout.split(/\r?\n/).includes(marker + '0')) {
+      return { ok: true, diagnosis };
+    }
+    return { ok: false, diagnosis, error: sudoFailure(result, diagnosis, marker) };
+  } catch (error) {
+    let message = error instanceof ExecutionError ? error.message : '無法完成 sudo 測試。請確認登入資料及主機設定。';
+    if (error.code === 'timeout' && diagnosis.waitingForSudo) {
+      message = diagnosis.usesPassword && !diagnosis.promptMatched
+        ? '等待 sudo 提示逾時。主機可能使用自訂提示，密碼尚未送出。'
+        : 'SSH 已登入，等待 sudo 測試結果逾時。';
+    }
+    return { ok: false, diagnosis, error: message };
+  } finally {
+    delete diagnosis.waitingForSudo;
+  }
+}
+
 // 取得主機指紋、驗證 SSH 登入，或確認 sudo 身分為 root。
 export async function testSsh(store, config, target, discover, elevated = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', 'SSH 連線逾時。請確認位址、埠號及跳板路徑。')), 20000);
   try {
-    if (elevated) {
-      const result = await runSsh(store, config, target, 'id -u', true, controller.signal);
-      if (result.exitCode !== 0 || result.stdout.trim() !== '0') {
-        throw new ExecutionError('privilege', target.sudoCredentialId
-          ? 'sudo 提權失敗。請確認密碼正確，而且 SSH 帳號有權使用 sudo。'
-          : '免密碼 sudo 提權失敗。若主機會要求密碼，請選「使用 sudo 密碼」後再測試。');
-      }
-      return { ok: true };
-    }
+    if (elevated) return await testSudo(store, config, target, controller.signal);
     const result = await withSshRoute(store, config, target, controller.signal, () => ({ ok: true }), discover);
     return discover ? { fingerprint: result } : result;
   } finally {

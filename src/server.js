@@ -110,7 +110,8 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const config = await store.configuration();
     const target = sshTestTarget(req.body, config, discover, elevated);
     try {
-      res.json(await testSsh(store, config, target, discover, elevated));
+      const result = await testSsh(store, config, target, discover, elevated);
+      res.status(result.ok === false ? 400 : 200).json(result);
     } catch (error) {
       throw new InputError(error instanceof ExecutionError ? error.message : '無法測試 SSH 連線。請確認登入資料及主機設定。');
     }

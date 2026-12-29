@@ -50,6 +50,7 @@ async function api(url, method = 'GET', body) {
   if (!response.ok) {
     const error = new Error(result.error || '無法完成請求。');
     error.status = response.status;
+    if (result.diagnosis) error.diagnosis = result.diagnosis;
     throw error;
   }
   return result;
@@ -566,6 +567,15 @@ function applySudoMode(data) {
   delete data.sudoMode;
 }
 
+// 顯示提權測試的各個階段，讓管理員確認密碼是否已傳送。
+function sudoSummary(diagnosis) {
+  const login = diagnosis.sshConnected ? 'SSH 已登入' : 'SSH 未連線';
+  const prompt = diagnosis.promptMatched ? '已收到指定提示' : '未收到指定提示';
+  const password = diagnosis.passwordSent ? '密碼已送出' : '密碼未送出';
+  const auth = diagnosis.usesPassword ? prompt + ' · ' + password : '免密碼模式';
+  return [login, auth, '退出碼 ' + (diagnosis.exitCode ?? '未取得')].join(' · ');
+}
+
 // 使用已確認的主機指紋獨立測試 sudo，避免顯示過期結果。
 function configureSudoTest(form, verifySsh) {
   const section = form.querySelector('[data-sudo-settings]');
@@ -605,11 +615,14 @@ function configureSudoTest(form, verifySsh) {
       sync();
       status.hidden = false;
       status.textContent = '正在測試 sudo 提權…';
-      await api('ssh/sudo', 'POST', { kind: 'hosts', ...data });
-      if (signature() === atStart) status.textContent = 'sudo 提權成功，請儲存主機設定。';
+      const result = await api('ssh/sudo', 'POST', { kind: 'hosts', ...data });
+      if (signature() === atStart) {
+        status.textContent = 'sudo 提權成功（UID 0），請儲存主機設定。' + sudoSummary(result.diagnosis);
+      }
     } catch (error) {
       if (signature() === atStart) {
-        status.hidden = true;
+        status.hidden = !error.diagnosis;
+        if (error.diagnosis) status.textContent = sudoSummary(error.diagnosis);
         alert(feedback, error.message);
       }
     } finally {
