@@ -1,4 +1,4 @@
-import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName,
+import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName, byName, compareNames,
   editorFields, formValue, configureRoster, hostOption, targetPicker, configureTargetPicker } from './forms.js';
 import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js';
 
@@ -48,7 +48,7 @@ function rootBadge(host) {
 function hostLabel(host, url, prefix = '') {
   if (!host) return '—';
   const name = prefix + host.name;
-  return (url ? anchor(url, name) : html(name)) + rootBadge(host);
+  return '<span data-sort-value="' + html(host.name) + '">' + (url ? anchor(url, name) : html(name)) + '</span>' + rootBadge(host);
 }
 
 // 主機與服務清單共用相同的位址欄位。
@@ -102,14 +102,50 @@ const panel = content => '<section class="panel panel-body">' + content + '</sec
 // 將同一組操作按鈕或連結排在一起。
 const actionRow = content => '<div class="actions">' + content + '</div>';
 
-// 用欄名與列資料產生表格，清單為空時顯示提示。
-function table(headings, rows, notice = '目前沒有資料') {
-  if (!rows.length) return blank(notice);
+// 清單預先依指定欄位排列，操作欄和單筆輸出只顯示標題。
+function table(headings, rows, { initial = 0, descending = false, actions = false, sortable = true } = {}) {
+  if (!rows.length) return blank('目前沒有資料');
+  const headers = headings.map((heading, index) => {
+    if (!sortable || (actions && index === headings.length - 1)) return '<th scope="col">' + html(heading) + '</th>';
+    const direction = index === initial ? ' aria-sort="' + (descending ? 'descending' : 'ascending') + '"' : '';
+    return '<th scope="col"' + direction + '><button type="button" data-sort-column>' + html(heading) + '</button></th>';
+  });
   return '<div class="table-responsive"><table class="table"><thead><tr>' +
-    headings.map(heading => '<th scope="col">' + html(heading) + '</th>').join('') +
+    headers.join('') +
     '</tr></thead><tbody>' + rows.map(cells => '<tr>' + cells.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('') +
     '</tbody></table></div>';
 }
+
+// 以原始時間及名稱排序，避免日期格式和 root 標籤影響比較。
+function cellValue(cell) {
+  const time = cell.querySelector('time');
+  if (time) return Date.parse(time.dateTime);
+  const value = cell.querySelector('[data-sort-value]')?.dataset.sortValue ?? cell.textContent.trim();
+  if (!value || value === '—' || value === '未記錄' || value === '位址未記錄') return null;
+  return /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : value;
+}
+
+// 移動已有的表格列，保留篩選結果、連結及操作按鈕的事件。
+function sortTable(header) {
+  const table = header.closest('table');
+  const body = table.tBodies[0];
+  const direction = header.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+  const rows = Array.from(body.rows, row => ({ row, value: cellValue(row.cells[header.cellIndex]) }));
+  rows.sort((a, b) => {
+    if (a.value === null || b.value === null) return Number(a.value === null) - Number(b.value === null);
+    const order = typeof a.value === 'number' && typeof b.value === 'number'
+      ? a.value - b.value : compareNames(a.value, b.value);
+    return direction === 'ascending' ? order : -order;
+  });
+  table.querySelector('th[aria-sort]')?.removeAttribute('aria-sort');
+  header.setAttribute('aria-sort', direction);
+  body.append(...rows.map(item => item.row));
+}
+
+root.addEventListener('click', event => {
+  const button = event.target.closest('button[data-sort-column]');
+  if (button) sortTable(button.closest('th'));
+});
 
 // 產生標示 DEV、NXT、PRD 等環境的標籤。
 function envBadge(env) {
@@ -164,27 +200,70 @@ function loginPage(message = '', warning = true) {
 
 // 用已載入的設定呈現主機與服務部署關係。
 function overview(main) {
+  const filters = [...config.environments].sort(compareNames).map(env =>
+    '<button type="button" class="pill env-' + html(env.toLowerCase()) + '" data-env="' + html(env) +
+    '" aria-pressed="false">' + html(env) + '</button>').join('');
+  const servicesByHost = new Map();
+  for (const service of byName(config.services)) {
+    if (!servicesByHost.has(service.hostId)) servicesByHost.set(service.hostId, []);
+    servicesByHost.get(service.hostId).push(service);
+  }
+  const entries = byName(config.hosts).map(host => {
+    const services = servicesByHost.get(host.id) || [];
+    const labels = services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('');
+    const terms = [host.name, host.host || '', host.env, ...services.map(service => service.name)];
+    const cells = [hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env),
+      '<div class="pills">' + (labels || '—') + '</div>'];
+    return { cells, env: host.env, terms: terms.map(term => term.toLocaleLowerCase()), count: services.length };
+  });
+  const rows = entries.map(entry => entry.cells);
   main.innerHTML = pageTitle('主機與服務總覽', '在同一頁查看各環境的主機與服務部署關係。') +
-    '<section class="panel"><header class="panel-body tool-row"><div class="inline-count"><span><strong>' + config.hosts.length +
-    '</strong> 台主機</span><span><strong>' + config.services.length + '</strong> 項服務</span></div>' +
-    '<input aria-label="搜尋主機、位址、環境或服務" id="search" class="search form-control" type="search" placeholder="搜尋主機、位址、環境或服務"></header><div id="overview-table"></div></section>';
+    '<section class="panel"><header class="panel-body overview-tools"><div class="tool-row">' +
+    '<div class="inline-count" role="status"><span><strong data-host-count></strong> 台主機</span>' +
+    '<span><strong data-service-count></strong> 項服務</span></div>' +
+    '<div class="pills env-filters" role="group" aria-label="篩選環境">' +
+    '<button type="button" class="pill" data-env="" aria-pressed="true">全部</button>' + filters + '</div></div>' +
+    '<input aria-label="搜尋主機、位址、環境或服務" id="search" class="search form-control" type="search" placeholder="搜尋主機、位址、環境或服務"></header>' +
+    '<div id="overview-table">' + (rows.length ? table(['主機', '主機位址', '環境', '部署的服務'], rows) : '') + '</div>' +
+    '<div data-no-results hidden>' + blank('找不到符合的主機或服務') + '</div>' +
+    (rows.length ? '' : blank('目前沒有可查看的主機') +
+      (admin() ? '<div class="panel-body">' + action(path('manage', 'hosts', 'new'), '新增主機') + '</div>' : '')) + '</section>';
   const search = main.querySelector('#search');
   const listing = main.querySelector('#overview-table');
-  // 依搜尋條件重新顯示主機與服務對照表。
+  const buttons = main.querySelectorAll('.env-filters button');
+  const selected = new Set();
+  // 保留每台主機對應的表格列，排序後仍可直接篩選。
+  listing.querySelectorAll('tbody tr').forEach((row, index) => {
+    entries[index].row = row;
+  });
+
+  // 只隱藏不符合條件的列，保留目前的排序和欄位標示。
   function draw() {
     const query = search.value.trim().toLocaleLowerCase();
-    const rows = [];
-    for (const host of config.hosts) {
-      const services = config.services.filter(service => service.hostId === host.id);
-      const terms = [host.name, host.host || '', host.env, ...services.map(service => service.name)];
-      if (!terms.some(term => term.toLocaleLowerCase().includes(query))) continue;
-      const labels = services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('');
-      rows.push([hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env),
-        '<div class="pills">' + (labels || '—') + '</div>']);
+    let hostCount = 0;
+    let serviceCount = 0;
+    for (const { row, env, terms, count } of entries) {
+      row.hidden = (selected.size > 0 && !selected.has(env)) || !terms.some(term => term.includes(query));
+      if (row.hidden) continue;
+      hostCount += 1;
+      serviceCount += count;
     }
-    listing.innerHTML = rows.length ? table(['主機', '主機位址', '環境', '部署的服務'], rows)
-      : blank(query ? '找不到符合的主機或服務' : '目前沒有可查看的主機') +
-        (admin() && !query ? '<div class="panel-body">' + action(path('manage', 'hosts', 'new'), '新增主機') + '</div>' : '');
+    main.querySelector('[data-host-count]').textContent = hostCount;
+    main.querySelector('[data-service-count]').textContent = serviceCount;
+    listing.hidden = !hostCount;
+    main.querySelector('[data-no-results]').hidden = hostCount > 0 || !entries.length;
+  }
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      const env = button.dataset.env;
+      if (!env) selected.clear();
+      else if (selected.has(env)) selected.delete(env);
+      else selected.add(env);
+      for (const item of buttons) {
+        item.setAttribute('aria-pressed', String(item.dataset.env ? selected.has(item.dataset.env) : !selected.size));
+      }
+      draw();
+    });
   }
   draw();
   search.addEventListener('input', draw);
@@ -254,7 +333,7 @@ function runForm(container, target, record) {
     try {
       const { options: available, reasons } = await api('runs/options', 'POST', requested(value));
       if (request !== version) return;
-      const choices = available.map(item => [item.type + ':' + item.id,
+      const choices = byName(available).map(item => [item.type + ':' + item.id,
         item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（root）' : '')]);
       const current = choices.length === 1 ? choices[0][0] : '';
       preset.innerHTML = option('', '請選擇', current) + options(choices, current);
@@ -295,7 +374,7 @@ function inventory(main, key, id) {
     const record = byId(key, id);
     if (!record) return missing(main);
     const host = target === 'host' ? record : hostFor(record);
-    const services = target === 'host' ? config.services.filter(service => service.hostId === id) : [];
+    const services = target === 'host' ? byName(config.services.filter(service => service.hostId === id)) : [];
     const details = '<dl class="facts">' +
       (target === 'service' ? '<dt>所在主機</dt><dd>' + hostLabel(host, path('hosts', host.id)) + '</dd>' : '') +
       '<dt>主機位址</dt><dd>' + hostAddress(host) + '</dd><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
@@ -310,9 +389,9 @@ function inventory(main, key, id) {
   }
   main.innerHTML = pageTitle(target === 'host' ? '主機清單' : '服務清單', '瀏覽詳細資料，或選擇單一目標及群組執行。') +
     '<section class="panel">' + (target === 'host'
-      ? table(['主機', '主機位址', '環境', '服務數'], config.hosts.map(host => [hostLabel(host, path(key, host.id)), hostAddress(host), envBadge(host.env),
+      ? table(['主機', '主機位址', '環境', '服務數'], byName(config.hosts).map(host => [hostLabel(host, path(key, host.id)), hostAddress(host), envBadge(host.env),
         String(config.services.filter(service => service.hostId === host.id).length)]))
-      : table(['服務', '所在主機', '主機位址', '環境'], config.services.map(service => {
+      : table(['服務', '所在主機', '主機位址', '環境'], byName(config.services).map(service => {
         const host = hostFor(service);
         return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env)];
       }))) + '</section>';
@@ -332,19 +411,18 @@ function groupPage(main, target, id) {
   }
   main.innerHTML = pageTitle('群組', '儲存常用的主機或服務組合。') + banner;
   for (const type of Object.keys(targets)) {
-    const items = config.groups.filter(group => group.target === type);
+    const items = byName(config.groups.filter(group => group.target === type));
     const headings = type === 'host' ? ['主機', '主機位址'] : ['服務', '所在主機', '主機位址'];
     const groups = items.map(group => {
       const controls = allowedToRun() && (admin() || group.owner === config.user.id)
         ? actionRow(action(path('groups', type, group.id), '編輯') + deleteControl('groups', group)) : '';
-      const rows = group.members.map(id => {
+      const members = group.members.map(id => byId(type === 'host' ? 'hosts' : 'services', id) || { name: '—' });
+      const rows = byName(members).map(member => {
         if (type === 'host') {
-          const host = byId('hosts', id);
-          return [hostLabel(host), hostAddress(host)];
+          return [hostLabel(member), hostAddress(member)];
         }
-        const service = byId('services', id);
-        const host = service && hostFor(service);
-        return [html(service?.name || '—'), hostLabel(host), hostAddress(host)];
+        const host = hostFor(member);
+        return [html(member.name), hostLabel(host), hostAddress(host)];
       });
       return '<div class="group-members"><div class="panel-body tool-row"><strong>' + html(group.name) +
         '</strong>' + controls + '</div>' + table(headings, rows) + '</div>';
@@ -824,7 +902,7 @@ function deleteControl(kind, item) {
   const references = kind === 'credentials' ? item.references : config.references?.[kind]?.[item.id];
   if (references?.length) {
     if (kind === 'credentials') return '<span class="muted">使用中</span>';
-    return '<details><summary>使用中（' + references.length + '）</summary>' + references.map(({ target, id, name }) => {
+    return '<details><summary>使用中（' + references.length + '）</summary>' + byName(references).map(({ target, id, name }) => {
       const url = target === 'groups' ? path('groups', byId('groups', id)?.target, id) : path('manage', target, id);
       const prefix = names[target] + ' ';
       if (target === 'hosts') {
@@ -875,7 +953,7 @@ function managementList(main, section) {
   const detailLabel = section === 'templates' ? '目標與發布狀態' : targeted ? '目標類型'
     : section === 'users' ? '角色與狀態' : section === 'hosts' ? '環境'
     : section === 'services' ? '所在主機' : '位址';
-  const rows = config[section].map(item => {
+  const rows = byName(config[section]).map(item => {
     let detail = targeted ? targets[item.target] : item.role || item.env || item.host;
     if (section === 'templates') detail += ' · ' + templateModes[item.mode || (item.target === 'service' ? 'service' : 'ssh')] +
       (item.published ? ' · 已發布' : ' · 草稿');
@@ -898,15 +976,15 @@ function managementList(main, section) {
   main.insertAdjacentHTML('beforeend',
     '<section class="panel"><header class="panel-body"><div class="tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</div>' + banner +
     (section === 'users' ? '' : '<p class="muted">使用中的資料須先移除或更換相關設定，才能刪除。</p>') + '</header>' +
-    table(headings, rows) + '</section>');
+    table(headings, rows, { actions: true }) + '</section>');
   if (section !== 'users') attachDelete(main, section, () => management(main, section));
 }
 
 // 顯示共用登入資料的用途與帳號，提供未使用資料的刪除操作。
 function credentialManagement(main) {
-  const rows = config.credentials.map(credential => {
+  const rows = byName(config.credentials).map(credential => {
     const references = credential.references || [];
-    const usage = references.map(({ target, id, name, username }) => {
+    const usage = byName(references).map(({ target, id, name, username }) => {
       const url = path('manage', target, id);
       const host = target === 'hosts' ? byId('hosts', id) : null;
       const label = host ? hostLabel(host, url, names[target] + ' ') : anchor(url, names[target] + ' ' + name);
@@ -923,14 +1001,14 @@ function credentialManagement(main) {
   main.insertAdjacentHTML('beforeend', '<section class="panel" id="credential-management">' +
     '<header class="panel-body"><div class="tool-row"><h2 class="panel-title">共用登入資料</h2>' +
     action(path('manage', 'credentials', 'new'), '新增登入資料') + '</div>' + banner + '</header>' +
-    table(['名稱', '類型', '使用位置與 SSH 帳號', '建立時間', '操作'], rows) + '</section>');
+    table(['名稱', '類型', '使用位置與 SSH 帳號', '建立時間', '操作'], rows, { actions: true }) + '</section>');
   attachDelete(main, 'credentials', () => management(main, 'credentials'));
 }
 
 // 顯示現有環境，並提供新增環境的表單。
 function environmentSettings(main) {
   main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">環境</h2><div class="pills settings-body">' +
-    config.environments.map(envBadge).join('') + '</div><form id="environment" class="form-actions">' + banner +
+    [...config.environments].sort(compareNames).map(envBadge).join('') + '</div><form id="environment" class="form-actions">' + banner +
     '<label class="field"><span>環境名稱</span><input class="form-control" name="name" required></label><div class="form-actions">' +
     button('新增環境') + '</div></form>'));
   attachSubmit(main.querySelector('#environment'), async data => {
@@ -945,7 +1023,7 @@ function environmentSettings(main) {
 function importPreview(rows) {
   const labels = { create: '新增', update: '更新', unchanged: '無變更', invalid: '驗證失敗' };
   const summary = Object.entries(labels).map(([key, label]) => label + ' ' + rows.filter(row => row.action === key).length).join(' · ');
-  const items = rows.map(row => {
+  const items = byName(rows).map(row => {
     const changes = row.changes.map(({ label, before, after }) => '<dt>' + html(label) + '</dt><dd>' +
       (before === null ? '' : html(before) + ' → ') + html(after) + '</dd>').join('');
     const detail = row.error ? html(row.error) : changes ? '<details' + (row.action === 'update' ? ' open' : '') +
@@ -953,7 +1031,7 @@ function importPreview(rows) {
     return [String(row.row), hostLabel({ ...row, name: row.name || '未命名' }) + '<div class="muted">' + html(row.id || '自動產生 ID') + '</div>', hostAddress(row),
       '<span class="pill status-' + (row.action === 'invalid' ? 'attention' : 'success') + '">' + html(labels[row.action]) + '</span>', detail];
   });
-  return '<p role="status">' + html(summary) + '</p>' + table(['序號', '主機 / ID', '主機位址', '匯入結果', '設定內容'], items);
+  return '<p role="status">' + html(summary) + '</p>' + table(['序號', '主機 / ID', '主機位址', '匯入結果', '設定內容'], items, { initial: 1 });
 }
 
 // 提供主機 JSON 的匯出、預覽與確認匯入操作。
@@ -1044,7 +1122,7 @@ function management(main, kind, id, type) {
 // 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
 function stepDetails(step) {
   if (step.status === 'restricted') return '<div class="step muted">' + html(step.name) + ' · 僅管理員或有權查看的執行者可讀取。</div>';
-  const result = step.fields?.length ? table(step.fields.map(field => field.name), [step.fields.map(fieldValue)])
+  const result = step.fields?.length ? table(step.fields.map(field => field.name), [step.fields.map(fieldValue)], { sortable: false })
     : step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
   const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>' +
     (step.httpStatus !== undefined ? 'HTTP ' + html(step.httpStatus) + '</p><pre>' + html(step.stdout)
@@ -1099,13 +1177,15 @@ async function results(main, id) {
     const data = await api('runs');
     main.innerHTML = pageTitle('執行結果', '查看已提交的主機與服務檢查。') + '<section class="panel">' +
       table(['時間', '目標', '提出者', '狀態', '結果摘要'], data.map(run => [
-        anchor(path('runs', run.id), date(run.createdAt)), html(targets[run.target] + ' · ' + run.resultsCount),
+        '<time datetime="' + html(run.createdAt) + '">' + anchor(path('runs', run.id), date(run.createdAt)) + '</time>',
+        html(targets[run.target] + ' · ' + run.resultsCount),
         html(run.submittedBy), runStatus(run), html(runCounts(run)),
-      ])) + '</section>';
+      ]), { descending: true }) + '</section>';
     return;
   }
   const run = await api('runs/' + encodeURIComponent(id));
   if (location.hash !== path('runs', id)) return;
+  run.results = byName(run.results);
   main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
     panel(actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
       (run.message ? '<p>' + html(run.message) + '</p>' : '')) +

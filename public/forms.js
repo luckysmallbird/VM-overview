@@ -1,4 +1,11 @@
 const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+// 以自然順序比較名稱，讓 mi2 排在 mi10 前面。
+export const compareNames = new Intl.Collator('zh-Hant', { numeric: true, sensitivity: 'base' }).compare;
+
+// 只排序顯示用的副本，保留設定及已選項目的順序。
+export function byName(items) {
+  return [...items].sort((a, b) => compareNames(a.name ?? a.username, b.name ?? b.username));
+}
 // 轉義文字中的 HTML 特殊字元。
 export const html = value => String(value ?? '').replace(/[&<>"']/g, symbol => escapeMap[symbol]);
 // 產生一個選項，依目前的值決定是否選取。
@@ -100,7 +107,7 @@ export function formValue(form) {
 }
 
 // 將資料清單轉成 ID 和顯示名稱的選項。
-const listed = values => values.map(item => [item.id, item.name || item.username]);
+const listed = values => byName(values).map(item => [item.id, item.name || item.username]);
 // 確認訊息用純文字列出主機資料。
 export function hostOption(host) {
   if (!host) return '—';
@@ -120,7 +127,7 @@ export function targetPicker(config, target, name, label, selected = [], groups 
   const multiple = name === 'members';
   const hosts = new Map(config.hosts.map(host => [host.id, host]));
   const records = target === 'host' ? config.hosts : config.services;
-  const choices = records.map(item => {
+  const choices = byName(records).map(item => {
     const host = target === 'host' ? item : hosts.get(item.hostId);
     const service = target === 'service' ? item.name : '';
     const title = (service ? service + ' · ' : '') + host.name + (host.rootEnabled ? ' [root]' : '');
@@ -129,7 +136,7 @@ export function targetPicker(config, target, name, label, selected = [], groups 
   });
   const selectedIds = new Set(selected);
   const byId = new Map(choices.map(item => [item.id, item]));
-  const groupChoices = groups.map(group => ({ id: 'group:' + group.id, text: group.name + '（' + group.members.length + ' 項）' }));
+  const groupChoices = byName(groups).map(group => ({ id: 'group:' + group.id, text: group.name + '（' + group.members.length + ' 項）' }));
   const type = target === 'host' ? '主機' : '服務';
   const switcher = groups.length ? '<div class="actions" data-target-mode>' +
     '<button type="button" class="btn btn-outline-secondary" data-mode="single" aria-pressed="true">單一' + type + '</button>' +
@@ -150,7 +157,7 @@ export function targetPicker(config, target, name, label, selected = [], groups 
     '<legend>' + html(label) + '</legend>' + switcher +
     '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋名稱或主機位址" placeholder="搜尋名稱或主機位址">' +
     '<select class="form-select" aria-label="篩選環境" data-env-filter>' + option('', '全部環境', '') +
-    options(config.environments.map(env => [env, env])) + '</select></div>' +
+    options([...config.environments].sort(compareNames).map(env => [env, env])) + '</select></div>' +
     '<div class="tool-row"><span class="muted" role="status" data-picked-summary></span>' +
     (multiple ? '<button type="button" class="btn btn-outline-secondary" data-select-all>勾選篩選結果</button>' : '') + '</div>' +
     picked + '<div class="picker-list">' + rows + '<p class="muted" data-empty hidden>找不到符合的項目。</p></div>' +
@@ -264,7 +271,7 @@ export function configureTargetPicker(form) {
 // 環境授權只需勾選，無須指定順序。
 function environmentChecks(label, environments, selected = []) {
   return '<fieldset class="full field" data-environments><legend>' + html(label) + '</legend><div class="actions">' +
-    environments.map(env => '<label class="check"><input type="checkbox" value="' + html(env) + '"' +
+    [...environments].sort(compareNames).map(env => '<label class="check"><input type="checkbox" value="' + html(env) + '"' +
       (selected.includes(env) ? ' checked' : '') + '><span>' + html(env) + '</span></label>').join('') + '</div></fieldset>';
 }
 export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼', su: 'su root 密碼' };
@@ -276,7 +283,7 @@ export const names = {
 // 依登入方式建立選項，名稱已表明是登入密碼時直接顯示全名。
 export function sshOptions(credentials, method) {
   const label = method === 'password' ? '密碼' : method === 'su' ? 'root 密碼' : method === 'sudo' ? 'sudo 密碼' : '私鑰';
-  return credentials.filter(item => item.kind === method).map(item => [
+  return byName(credentials.filter(item => item.kind === method)).map(item => [
     item.id, item.name.endsWith(method === 'password' ? '登入密碼' : label) ? item.name : item.name + '（' + label + '）',
   ]);
 }
@@ -428,7 +435,7 @@ function templateEditor(config, item, target) {
 
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
-  const envs = config.environments.map(env => [env, env]);
+  const envs = [...config.environments].sort(compareNames).map(env => [env, env]);
   const main = kind === 'users' ? '' : input('name', '名稱', item.name);
   const targetField = '<input type="hidden" name="target" value="' + html(target) + '">';
   switch (kind) {
@@ -462,7 +469,7 @@ export function editorFields(config, kind, item, target) {
         targetPicker(config, target, 'members', '群組成員', item.members);
     case 'suites':
       return main + targetField + roster('templates', '模板執行順序',
-        config.templates.filter(template => template.target === target)
+        byName(config.templates.filter(template => template.target === target))
           .map(template => [template.id, template.name + (template.published ? '' : '（草稿）')]), item.templates) +
         '<p class="full muted">命令會依這裡的順序執行。命令群內的每份模板都發布且適用於目標後，才會出現在執行選單。</p>';
     case 'templates':
