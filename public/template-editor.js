@@ -198,7 +198,7 @@ export function configureTemplateEditor(form, api) {
     if (testing) return;
     if (!target) { testMessage.textContent = '請先選擇實際測試目標。'; return; }
     const data = templateFormValue(form);
-    if (!window.confirm('確定要對「' + target.closest('label').textContent + '」實際執行目前的模板？')) return;
+    if (!window.confirm('確定要對「' + target.closest('label').dataset.label + '」實際執行目前的模板？')) return;
     testing = true;
     test.disabled = true;
     testMessage.textContent = '測試執行中…';

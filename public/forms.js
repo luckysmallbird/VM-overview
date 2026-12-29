@@ -101,10 +101,18 @@ export function formValue(form) {
 
 // 將資料清單轉成 ID 和顯示名稱的選項。
 const listed = values => values.map(item => [item.id, item.name || item.username]);
-// 供目標選擇器與確認訊息共用的主機名稱、位址及提權標記。
+// 確認訊息用純文字列出主機資料。
 export function hostOption(host) {
   if (!host) return '—';
-  return host.name + (host.host ? ' · ' + host.host : '') + (host.rootEnabled ? ' [root]' : '');
+  return host.name + (host.rootEnabled ? ' [root]' : '') + (host.host ? ' · ' + host.host : '');
+}
+
+// 選項和已選成員共用欄位，讓長短不同的名稱也能對齊位址。
+function pickerColumns({ service, host, env }) {
+  const name = html(host.name) + (host.rootEnabled ? ' <span class="pill root-badge">root</span>' : '');
+  return '<span class="picker-columns">' + (service ? '<span>' + html(service) + '</span> ' : '') +
+    '<span>' + name + '</span> <span class="host-address">' + html(host.host || '—') + '</span> ' +
+    '<span class="muted">' + html(env) + '</span></span>';
 }
 
 // 依服務的所在主機提供環境與提權標記，保留原始 ID 供提交。
@@ -114,8 +122,10 @@ export function targetPicker(config, target, name, label, selected = [], groups 
   const records = target === 'host' ? config.hosts : config.services;
   const choices = records.map(item => {
     const host = target === 'host' ? item : hosts.get(item.hostId);
-    const text = target === 'host' ? hostOption(host) : item.name + ' · ' + hostOption(host);
-    return { id: name === 'selection' ? 'single:' + item.id : item.id, text, env: host.env };
+    const service = target === 'service' ? item.name : '';
+    const title = (service ? service + ' · ' : '') + host.name + (host.rootEnabled ? ' [root]' : '');
+    const text = title + ' · ' + (host.host || '—') + ' · ' + host.env;
+    return { id: name === 'selection' ? 'single:' + item.id : item.id, text, title, service, host, env: host.env };
   });
   const selectedIds = new Set(selected);
   const byId = new Map(choices.map(item => [item.id, item]));
@@ -126,14 +136,17 @@ export function targetPicker(config, target, name, label, selected = [], groups 
     '<button type="button" class="btn btn-outline-secondary" data-mode="group" aria-pressed="false">已存群組</button></div>' : '';
   const picked = multiple ? '<div class="actions" data-picked>' + selected.map(id => {
     const item = byId.get(id);
-    return item ? memberButton(id, item.text + ' · ' + item.env) : '';
+    return item ? memberButton(id, item.text, pickerColumns(item)) : '';
   }).join('') + '</div>' : '';
-  const rows = [...choices, ...groupChoices].map(({ id, text, env }) =>
-    '<label class="check picker-row" data-env="' + html(env) + '"' + (env ? '' : ' hidden') + '>' +
+  const rows = [...choices, ...groupChoices].map(choice => {
+    const { id, text, env } = choice;
+    return '<label class="check picker-row" data-label="' + html(text) + '" data-name="' + html(choice.title || text) +
+    '" data-env="' + html(env) + '"' + (env ? '' : ' hidden') + '>' +
     '<input type="' + (multiple ? 'checkbox' : 'radio') + '"' + (multiple ? '' : ' name="' + name + '"') +
     (name === 'hostId' ? ' required' : '') + ' value="' + html(id) + '"' + (selectedIds.has(id) ? ' checked' : '') + '>' +
-    '<span>' + html(text) + (env ? ' · ' + html(env) : '') + '</span></label>').join('');
-  return '<fieldset class="field full target-picker" data-picker' + (multiple ? ' data-members' : '') + '>' +
+    (env ? pickerColumns(choice) : '<span>' + html(text) + '</span>') + '</label>';
+  }).join('');
+  return '<fieldset class="field full target-picker" data-picker data-target="' + target + '"' + (multiple ? ' data-members' : '') + '>' +
     '<legend>' + html(label) + '</legend>' + switcher +
     '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋名稱或主機位址" placeholder="搜尋名稱或主機位址">' +
     '<select class="form-select" aria-label="篩選環境" data-env-filter>' + option('', '全部環境', '') +
@@ -145,9 +158,9 @@ export function targetPicker(config, target, name, label, selected = [], groups 
 }
 
 // 已選成員依加入順序排列，可直接點選移除。
-function memberButton(id, label) {
+function memberButton(id, label, columns) {
   return '<button type="button" class="pill" data-selected-id="' + html(id) + '" aria-label="移除 ' +
-    html(label) + '">' + html(label) + ' ×</button>';
+    html(label) + '">' + columns + ' ×</button>';
 }
 
 // 搜尋和篩選只改變可見項目，已選成員仍保留在清單上方。
@@ -176,7 +189,7 @@ export function configureTargetPicker(form) {
     for (const row of rows) {
       const inMode = groupMode ? !row.dataset.env : Boolean(row.dataset.env);
       const inEnvironment = !env || row.dataset.env === env;
-      row.hidden = !inMode || !inEnvironment || !row.textContent.toLocaleLowerCase().includes(query);
+      row.hidden = !inMode || !inEnvironment || !row.dataset.label.toLocaleLowerCase().includes(query);
     }
     const visible = rows.filter(row => !row.hidden);
     picker.querySelector('[data-empty]').hidden = visible.length > 0;
@@ -186,7 +199,12 @@ export function configureTargetPicker(form) {
       selectAll.disabled = !visible.some(row => !row.querySelector('input').checked);
     } else {
       const selected = picker.querySelector('input[type=radio]:checked');
-      summary.textContent = selected ? '已選 ' + selected.closest('label').textContent : '請選擇一項';
+      const row = selected?.closest('label');
+      summary.textContent = row ? '已選 ' + row.dataset.name : '請選擇一項';
+      if (row?.dataset.env) {
+        const address = row.querySelector('.host-address').textContent;
+        summary.textContent += ' · ' + row.dataset.env + '\n主機位址 ' + address;
+      }
     }
   }
 
@@ -200,7 +218,8 @@ export function configureTargetPicker(form) {
     }
     for (const input of items) {
       input.checked = true;
-      picked.insertAdjacentHTML('beforeend', memberButton(input.value, input.closest('label').textContent));
+      const row = input.closest('label');
+      picked.insertAdjacentHTML('beforeend', memberButton(input.value, row.dataset.label, row.querySelector('.picker-columns').outerHTML));
     }
     refresh();
   }
