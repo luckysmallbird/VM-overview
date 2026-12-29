@@ -7,9 +7,9 @@ let config;
 let refreshTimer;
 const targets = { host: '主機', service: '服務' };
 const templateModes = { ssh: 'SSH Script', http: 'HTTP Request', service: '內建服務檢查' };
+const commandSections = ['templates', 'suites'];
 const managementSections = [
   { label: '主機與服務', sections: ['hosts', 'services'] },
-  { label: '查詢設定', sections: ['templates', 'suites'] },
   { label: '帳號與進階', sections: ['users', 'environments', 'credentials', 'jumps', 'host-json'] },
 ];
 const statusNames = {
@@ -117,11 +117,15 @@ function envBadge(env) {
 }
 
 // 建立共用側欄和內容區，並接上登出操作。
-function layout(page) {
-  const nav = [['', '總覽'], ['hosts', '主機'], ['services', '服務'], ['groups', '群組'], ['runs', '執行結果']];
+function layout(page, section) {
+  const nav = [['', '總覽'], ['hosts', '主機'], ['services', '服務'], ['groups', '群組']];
+  if (admin()) nav.push(['script', 'Script', path('manage', commandSections[0])]);
+  nav.push(['runs', '執行結果']);
   if (admin()) nav.push(['manage', '管理']);
-  const links = nav.map(([key, label]) =>
-    '<a href="' + path(key) + '"' + (page === key ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
+  // 命令設定沿用原網址，清單與編輯頁都標示 Script。
+  const current = page === 'manage' && commandSections.includes(section) ? 'script' : page;
+  const links = nav.map(([key, label, url = path(key)]) =>
+    '<a href="' + url + '"' + (current === key ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
   root.innerHTML = '<div class="layout"><aside class="sidebar">' + brand() +
     '<nav class="navlinks" aria-label="主選單">' + links + '</nav><div class="account"><strong>' + html(config.user.username) +
     '</strong><small>' + html(config.user.role) + '</small><button class="btn btn-outline-secondary" id="logout" type="button">登出</button>' +
@@ -1008,15 +1012,22 @@ function hostJsonSettings(main) {
   });
 }
 
-// 依目前設定顯示三個管理入口與該分區的項目。
+// 共用設定編輯流程，依分區顯示命令設定或管理導覽。
 function management(main, kind, id, type) {
   if (!admin()) return missing(main);
   const section = kind || 'hosts';
+  const isCommand = commandSections.includes(section);
   const active = managementSections.find(group => group.sections.includes(section));
-  if (!active) return missing(main);
+  if (!active && !isCommand) return missing(main);
   if (id) {
     if (!Array.isArray(config[section])) return missing(main);
     return renderEditor(main, section, id, type, path('manage', section));
+  }
+  if (isCommand) {
+    const tabs = commandSections.map(key => managementLink(key, names[key], section)).join('');
+    main.innerHTML = pageTitle('命令設定', '') +
+      '<nav class="secondary-nav management-sections" aria-label="命令設定">' + tabs + '</nav>';
+    return managementList(main, section);
   }
   const primaryNav = managementSections.map(group =>
     managementLink(group.sections[0], group.label, active.sections[0])).join('');
@@ -1130,7 +1141,7 @@ async function render() {
   clearTimeout(refreshTimer);
   if (!config) return loginPage();
   const [page = '', one, two, three] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
-  const main = layout(page);
+  const main = layout(page, one);
   if (page === '') overview(main);
   else if (page === 'hosts' || page === 'services') inventory(main, page, one);
   else if (page === 'groups') await groupPage(main, one, two);
