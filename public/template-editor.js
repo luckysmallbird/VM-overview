@@ -167,11 +167,16 @@ export function configureTemplateEditor(form, api) {
   }
 
   form.addEventListener('input', event => {
+    if (event.target.closest('[data-picker]')) return;
     if (event.target.closest('[data-template-sample]')) previewEnabled = true;
     update();
     schedule();
   });
-  form.addEventListener('change', () => { update(); schedule(); });
+  form.addEventListener('change', event => {
+    if (event.target.closest('[data-picker]')) return;
+    update();
+    schedule();
+  });
   form.querySelector('[data-add-field]').addEventListener('click', () => {
     if (fieldList.children.length >= 16) return;
     fieldList.append(form.querySelector('[data-output-field-template]').content.cloneNode(true));
@@ -189,11 +194,11 @@ export function configureTemplateEditor(form, api) {
 
   // 實際測試只在使用者確認後發送，原始輸出可直接拿來繼續調整規則。
   test.addEventListener('click', async () => {
-    const target = form.elements.testTarget;
+    const target = form.querySelector('[name="testTarget"]:checked');
     if (testing) return;
-    if (!target.value) { testMessage.textContent = '請先選擇實際測試目標。'; return; }
+    if (!target) { testMessage.textContent = '請先選擇實際測試目標。'; return; }
     const data = templateFormValue(form);
-    if (!window.confirm('確定要對「' + target.selectedOptions[0].textContent + '」實際執行目前的模板？')) return;
+    if (!window.confirm('確定要對「' + target.closest('label').textContent + '」實際執行目前的模板？')) return;
     testing = true;
     test.disabled = true;
     testMessage.textContent = '測試執行中…';

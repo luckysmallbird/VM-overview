@@ -237,16 +237,17 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const { submittedById, results: recorded, ...summary } = run;
     const admin = user.role === 'admin';
     const mayReadElevated = admin || (user.role === 'dev' && user.elevated && submittedById === user.id);
-    const results = recorded.filter(result => {
+    const results = recorded.flatMap(result => {
       const currentHost = hostFor(config, run.target, config[run.target === 'host' ? 'hosts' : 'services']
         .find(record => record.id === result.targetId));
-      return admin || (currentHost && canView(user, result.env) && canView(user, currentHost.env));
-    }).map(result => {
+      if (!admin && (!currentHost || !canView(user, result.env) || !canView(user, currentHost.env))) return [];
+      // 服務搬遷後，避免把新主機的標籤套到紀錄中的舊主機。
+      const sameHost = currentHost && (run.target === 'host' || currentHost.name === result.hostName);
       const status = run.status === 'failed' && result.status === 'queued' ? 'skipped' : result.status;
       const steps = result.steps.map(step => step.elevated && !mayReadElevated
         ? { name: '提權結果', status: 'restricted', checkedAt: step.checkedAt }
         : step);
-      return { ...result, status, steps };
+      return [{ ...result, status, steps, rootEnabled: Boolean(sameHost && hasElevation(currentHost)) }];
     });
     if (!results.length && !admin) return null;
     const counts = { success: 0, attention: 0, skipped: 0, interrupted: 0, queued: 0, running: 0 };

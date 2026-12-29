@@ -1,5 +1,5 @@
 import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName,
-  editorFields, formValue, configureRoster } from './forms.js';
+  editorFields, formValue, configureRoster, hostOption, targetPicker, configureTargetPicker } from './forms.js';
 import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js';
 
 const root = document.querySelector('#app');
@@ -39,6 +39,17 @@ const hostFor = service => config.hosts.find(host => host.id === service.hostId)
 // 依資料種類與 ID 取得指定項目。
 const byId = (kind, id) => config[kind]?.find(item => item.id === id);
 
+// 標籤只反映主機設定，與目前使用者的提權授權分開判斷。
+function rootBadge(host) {
+  return host?.rootEnabled ? '<span class="pill root-badge" title="此主機已設定 root 提權">root</span>' : '';
+}
+
+// 讓主機連結與純文字名稱共用同一個標籤。
+function hostLabel(host, url) {
+  if (!host) return '—';
+  return (url ? anchor(url, host.name) : html(host.name)) + rootBadge(host);
+}
+
 // 呼叫網站 API，解析 JSON 並將 HTTP 錯誤交給呼叫端。
 async function api(url, method = 'GET', body) {
   const response = await fetch('/api/' + url, {
@@ -73,7 +84,7 @@ const banner = '<div role="alert" data-alert hidden></div>';
 // 產生清單沒有資料時顯示的訊息。
 const blank = (notice, detail = '') => '<div class="empty"><strong>' + html(notice) + '</strong>' + (detail ? '<p>' + html(detail) + '</p>' : '') + '</div>';
 // 建立頁面標題與簡短說明。
-const pageTitle = (title, description) => '<h1 class="page-title">' + html(title) + '</h1>' +
+const pageTitle = (title, description, host) => '<h1 class="page-title">' + html(title) + rootBadge(host) + '</h1>' +
   (description ? '<p class="page-intro">' + html(description) + '</p>' : '');
 // 將頁面內容包在共用樣式的面板內。
 const panel = content => '<section class="panel panel-body">' + content + '</section>';
@@ -153,7 +164,7 @@ function overview(main) {
       const terms = [host.name, host.env, ...services.map(service => service.name)];
       if (!terms.some(term => term.toLocaleLowerCase().includes(query))) continue;
       const labels = services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('');
-      rows.push([anchor(path('hosts', host.id), host.name), envBadge(host.env), '<div class="pills">' + (labels || '—') + '</div>']);
+      rows.push([hostLabel(host, path('hosts', host.id)), envBadge(host.env), '<div class="pills">' + (labels || '—') + '</div>']);
     }
     listing.innerHTML = rows.length ? table(['主機', '環境', '部署的服務'], rows)
       : blank(query ? '找不到符合的主機或服務' : '目前沒有可查看的主機') +
@@ -184,24 +195,22 @@ function runForm(container, target, record) {
   }
   const key = target === 'host' ? 'hosts' : 'services';
   const groups = config.groups.filter(group => group.target === target);
-  const choices = record ? [[record.id, record.name]] : config[key].map(item =>
-    [item.id, item.name + ' · ' + (target === 'host' ? item.env : hostFor(item)?.name)]);
-  if (!choices.length) {
+  if (!config[key].length) {
     container.insertAdjacentHTML('beforeend', panel('<p class="muted">目前沒有可執行的' + targets[target] + '。</p>' +
       (admin() ? action(path('manage', key, 'new'), '新增' + targets[target]) : '')));
     return;
   }
+  const picker = record ? '<input type="hidden" name="selection" value="' + html('single:' + record.id) + '">'
+    : targetPicker(config, target, 'selection', '執行目標', [], groups);
   container.insertAdjacentHTML('beforeend', panel(
     '<h2 class="panel-title">' + (target === 'host' ? '查詢主機' : '檢查服務') + '</h2><form id="run-form">' + banner +
-    '<div class="form-grid form-actions">' + select('selection', '執行目標', [
-      ...choices.map(([id, name]) => ['single:' + id, name]),
-      ...(!record ? groups.map(group => ['group:' + group.id, group.name + '（群組）']) : []),
-    ], record ? 'single:' + record.id : '', false) +
+    '<div class="form-grid form-actions">' + picker +
     select('preset', '命令模板或命令群', []) +
     '<p class="full muted" data-run-help role="status"></p></div><div class="form-actions">' +
     button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
   const form = container.querySelector('#run-form');
-  const selection = form.elements.selection;
+  configureTargetPicker(form);
+  const selection = form.querySelector('[data-picker]') || form.elements.selection;
   const preset = form.elements.preset;
   const submit = form.querySelector('button[type="submit"]');
   const help = form.querySelector('[data-run-help]');
@@ -220,13 +229,14 @@ function runForm(container, target, record) {
     preset.disabled = true;
     submit.disabled = true;
     alert(form, '');
-    if (!selection.value) {
+    const value = record ? selection.value : selection.querySelector('input:checked')?.value;
+    if (!value) {
       help.textContent = '先選擇單一目標或已儲存的群組。';
       return;
     }
     help.textContent = '正在載入可用命令…';
     try {
-      const { options: available, reasons } = await api('runs/options', 'POST', requested(selection.value));
+      const { options: available, reasons } = await api('runs/options', 'POST', requested(value));
       if (request !== version) return;
       const choices = available.map(item => [item.type + ':' + item.id,
         item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（root）' : '')]);
@@ -243,7 +253,9 @@ function runForm(container, target, record) {
       alert(form, error.message);
     }
   }
-  selection.addEventListener('change', loadOptions);
+  selection.addEventListener('change', event => {
+    if (event.target.name === 'selection') void loadOptions();
+  });
   preset.addEventListener('change', () => { submit.disabled = !preset.value; });
   void loadOptions();
   attachSubmit(form, async data => {
@@ -271,21 +283,21 @@ function inventory(main, key, id) {
     const details = '<dl class="facts"><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
       (target === 'host' ? '<dt>部署的服務</dt><dd class="pills">' +
         (services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('') || '—') + '</dd>'
-      : '<dt>所在主機</dt><dd>' + anchor(path('hosts', host.id), host.name) + '</dd>' +
+      : '<dt>所在主機</dt><dd>' + hostLabel(host, path('hosts', host.id)) + '</dd>' +
         (record.check ? '<dt>檢查方式</dt><dd>' + html({ http: 'HTTP', systemd: 'SSH / systemd', custom: '自訂命令模板' }[record.check]) +
           '</dd><dt>檢查目標</dt><dd>' + html(record.address) + '</dd>' : '')) + '</dl>';
-    main.innerHTML = pageTitle(record.name, targets[target] + '明細') + panel(details +
+    main.innerHTML = pageTitle(record.name, targets[target] + '明細', target === 'host' ? host : null) + panel(details +
       actionRow(action(path(key), '回到清單') + (admin() ? action(path('manage', key, id), '編輯設定') : '')));
     runForm(main, target, record);
     return;
   }
   main.innerHTML = pageTitle(target === 'host' ? '主機清單' : '服務清單', '瀏覽詳細資料，或選擇單一目標及群組執行。') +
     '<section class="panel">' + (target === 'host'
-      ? table(['主機', '環境', '服務數'], config.hosts.map(host => [anchor(path(key, host.id), host.name), envBadge(host.env),
+      ? table(['主機', '環境', '服務數'], config.hosts.map(host => [hostLabel(host, path(key, host.id)), envBadge(host.env),
         String(config.services.filter(service => service.hostId === host.id).length)]))
       : table(['服務', '所在主機', '環境'], config.services.map(service => {
         const host = hostFor(service);
-        return [anchor(path(key, service.id), service.name), anchor(path('hosts', host.id), host.name), envBadge(host.env)];
+        return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), envBadge(host.env)];
       }))) + '</section>';
   runForm(main, target);
 }
@@ -306,8 +318,8 @@ function groupPage(main, target, id) {
     const items = config.groups.filter(group => group.target === type);
     main.insertAdjacentHTML('beforeend', '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' +
       targets[type] + '群組</h2>' + (allowedToRun() ? action(path('groups', type, 'new'), '新增群組') : '') + '</header>' +
-      table(['名稱', '成員', '操作'], items.map(group => [html(group.name), html(group.members.map(id =>
-        byId(type === 'host' ? 'hosts' : 'services', id)?.name || '—').join('、')),
+      table(['名稱', '成員', '操作'], items.map(group => [html(group.name), group.members.map(id =>
+        type === 'host' ? hostLabel(byId('hosts', id)) : html(byId('services', id)?.name || '—')).join('、'),
       allowedToRun() && (admin() || group.owner === config.user.id)
         ? actionRow(action(path('groups', type, group.id), '編輯') + deleteControl('groups', group)) : '—'])) + '</section>');
   }
@@ -677,7 +689,7 @@ function configureServiceEditor(form) {
 // 依角色說明權限，並顯示該角色需要的欄位。
 function configureUserEditor(form) {
   const role = form.elements.role;
-  const environments = form.querySelector('[data-roster="envs"]');
+  const environments = form.querySelector('[data-environments]');
   const elevated = form.elements.elevated.closest('label');
   const help = form.querySelector('[data-role-help]');
   // 更新角色的權限說明與專用設定。
@@ -710,13 +722,15 @@ async function renderEditor(main, kind, id, target, back) {
     return;
   }
   const supportsSsh = kind === 'hosts' || kind === 'jumps';
-  main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (['groups', 'templates'].includes(kind) ? targets[item.target || target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
+  const title = (id === 'new' ? '新增' : '編輯') + (['groups', 'templates'].includes(kind) ? targets[item.target || target] : '') + names[kind];
+  main.innerHTML = pageTitle(title, item.name || item.username || '填寫設定並儲存。', kind === 'hosts' ? item : null) +
     panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
       '</div><div class="form-actions actions"><button type="submit" class="btn btn-primary" data-save-settings>儲存</button>' +
       action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : '') +
       (kind === 'hosts' ? '<form id="elevation-credential-form"></form>' : ''));
   const form = main.querySelector('#editor');
   configureRoster(form);
+  configureTargetPicker(form);
   if (supportsSsh) configureCredentialPicker(form, main.querySelector('#ssh-credential-form'));
   const verifySsh = supportsSsh ? configureSshTest(form, kind) : null;
   if (kind === 'hosts') {
@@ -774,7 +788,7 @@ function deleteControl(kind, item) {
     if (kind === 'credentials') return '<span class="muted">使用中</span>';
     return '<details><summary>使用中（' + references.length + '）</summary>' + references.map(({ target, id, name }) => {
       const url = target === 'groups' ? path('groups', byId('groups', id)?.target, id) : path('manage', target, id);
-      return '<div>' + anchor(url, names[target] + ' ' + name) + '</div>';
+      return '<div>' + anchor(url, names[target] + ' ' + name) + (target === 'hosts' ? rootBadge(byId('hosts', id)) : '') + '</div>';
     }).join('') + '</details>';
   }
   return '<button type="button" class="btn btn-outline-secondary" data-delete-id="' + html(item.id) +
@@ -787,7 +801,8 @@ function attachDelete(main, kind, redraw) {
   main.querySelectorAll('[data-delete-id]').forEach(control => control.addEventListener('click', async () => {
     if (deleting) return;
     const item = byId(kind, control.dataset.deleteId);
-    if (!item || !window.confirm('確定要刪除「' + item.name + '」？此操作會移除設定，歷史執行紀錄會保留。')) return;
+    const label = kind === 'hosts' ? hostOption(item) : item?.name;
+    if (!item || !window.confirm('確定要刪除「' + label + '」？此操作會移除設定，歷史執行紀錄會保留。')) return;
     deleting = true;
     control.disabled = true;
     alert(main, '');
@@ -796,7 +811,7 @@ function attachDelete(main, kind, redraw) {
       config = await api('config');
       if (main.isConnected) {
         redraw();
-        alert(main, '已刪除「' + item.name + '」。', false);
+        alert(main, '已刪除「' + label + '」。', false);
       }
     } catch (error) {
       if (main.isConnected) alert(main, error.message);
@@ -814,13 +829,14 @@ function managementList(main, section) {
     : section === 'users' ? '角色與狀態' : section === 'hosts' ? '環境'
     : section === 'services' ? '所在主機' : '位址';
   const rows = config[section].map(item => {
-    let detail = targeted ? targets[item.target] : item.role || item.env ||
-      (section === 'services' ? hostFor(item)?.name : item.host);
+    let detail = targeted ? targets[item.target] : item.role || item.env || item.host;
     if (section === 'templates') detail += ' · ' + templateModes[item.mode || (item.target === 'service' ? 'service' : 'ssh')] +
       (item.published ? ' · 已發布' : ' · 草稿');
     if (section === 'users') detail += item.active ? ' · 已啟用' : ' · 已停用';
     const remove = section === 'users' ? '' : deleteControl(section, item);
-    return [html(item.name || item.username), html(detail || '—'), actionRow(action(path('manage', section, item.id), '編輯') + remove)];
+    const label = section === 'hosts' ? hostLabel(item) : html(item.name || item.username);
+    const info = section === 'services' ? hostLabel(hostFor(item)) : html(detail || '—');
+    return [label, info, actionRow(action(path('manage', section, item.id), '編輯') + remove)];
   });
   const additions = targeted ? Object.keys(targets).map(target =>
     action(path('manage', section, 'new', target), '新增' + targets[target] + names[section])).join('')
@@ -837,7 +853,8 @@ function credentialManagement(main) {
   const rows = config.credentials.map(credential => {
     const references = credential.references || [];
     const usage = references.map(({ target, id, name, username }) =>
-      '<div>' + anchor(path('manage', target, id), names[target] + ' ' + name) + ' · ' + html(username || '帳號未設定') + '</div>').join('');
+      '<div>' + anchor(path('manage', target, id), names[target] + ' ' + name) +
+      (target === 'hosts' ? rootBadge(byId('hosts', id)) : '') + ' · ' + html(username || '帳號未設定') + '</div>').join('');
     const remove = deleteControl('credentials', credential);
     const created = credential.createdAt
       ? '<time datetime="' + html(credential.createdAt) + '">' + html(date(credential.createdAt)) + '</time>'
@@ -875,7 +892,7 @@ function importPreview(rows) {
       (before === null ? '' : html(before) + ' → ') + html(after) + '</dd>').join('');
     const detail = row.error ? html(row.error) : changes ? '<details' + (row.action === 'update' ? ' open' : '') +
       '><summary>查看設定（' + row.changes.length + ' 個欄位）</summary><dl class="facts settings-body">' + changes + '</dl></details>' : '—';
-    return [String(row.row), html(row.name || '未命名') + '<div class="muted">' + html(row.id || '自動產生 ID') + '</div>',
+    return [String(row.row), html(row.name || '未命名') + rootBadge(row) + '<div class="muted">' + html(row.id || '自動產生 ID') + '</div>',
       '<span class="pill status-' + (row.action === 'invalid' ? 'attention' : 'success') + '">' + html(labels[row.action]) + '</span>', detail];
   });
   return '<p role="status">' + html(summary) + '</p>' + table(['序號', '主機 / ID', '匯入結果', '設定內容'], items);
@@ -972,6 +989,12 @@ function stepDetails(step) {
     (step.message ? '<p>' + html(step.message) + '</p>' : '') + result + output + '</div>';
 }
 
+// 服務結果將提權標籤放在所在主機旁。
+function resultLabel(target, result) {
+  const name = target === 'service' ? result.name + ' · ' + result.hostName : result.name;
+  return html(name) + rootBadge(result);
+}
+
 // 將批次執行的同一模板欄位並排呈現，便於比較不同主機及服務。
 function comparisonTables(run) {
   if (run.results.length < 2) return '';
@@ -982,7 +1005,7 @@ function comparisonTables(run) {
     const columns = [...new Set(steps.flatMap(step => (step?.fields || []).map(field => field.name)))];
     if (!columns.length) continue;
     const name = steps.find(step => step?.fields?.length).name;
-    const rows = run.results.map((result, row) => [html(result.name), ...columns.map(name => fieldValue(steps[row]?.fields?.find(field => field.name === name))),
+    const rows = run.results.map((result, row) => [resultLabel(run.target, result), ...columns.map(name => fieldValue(steps[row]?.fields?.find(field => field.name === name))),
       status(steps[row]?.status || result.status)]);
     panels.push(panel('<h2 class="panel-title">' + html(name) + ' · 批次比較</h2>' + table(['目標', ...columns, '狀態'], rows)));
   }
@@ -1018,8 +1041,8 @@ async function results(main, id) {
     panel(actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
       (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
     comparisonTables(run) +
-    run.results.map(result => panel('<div class="tool-row"><h2 class="panel-title">' + html(result.name) +
-      (run.target === 'service' ? ' · ' + html(result.hostName) : '') + '</h2>' + actionRow(envBadge(result.env) + status(result.status)) +
+    run.results.map(result => panel('<div class="tool-row"><h2 class="panel-title">' + resultLabel(run.target, result) +
+      '</h2>' + actionRow(envBadge(result.env) + status(result.status)) +
       '</div><div class="steps">' + result.steps.map(stepDetails).join('') + '</div>')).join('');
   if (['queued', 'running'].includes(run.status)) {
     refreshTimer = setTimeout(() => {

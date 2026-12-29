@@ -37,7 +37,7 @@ function checkbox(name, label, enabled) {
 }
 
 // 產生一列可選取、移動或刪除的清單項目。
-const rosterRow = (values, current) => '<div class="roster-row"><select class="form-select" aria-label="選擇項目">' +
+const rosterRow = (values, current) => '<div class="roster-row"><span data-position></span><select class="form-select" aria-label="選擇項目">' +
   option('', '請選擇', '') + options(values, current) + '</select>' +
   '<button type="button" class="btn btn-outline-secondary" data-move="-1">上移</button>' +
   '<button type="button" class="btn btn-outline-secondary" data-move="1">下移</button>' +
@@ -52,34 +52,201 @@ function roster(name, label, values, selected = []) {
 
 // 處理清單項目的新增、移除及順序調整。
 export function configureRoster(form) {
+  // 新增、移動或移除後，依畫面順序更新編號和邊界按鈕。
+  function updatePositions(list) {
+    const rows = [...list.children];
+    rows.forEach((row, index) => {
+      row.querySelector('[data-position]').textContent = index + 1;
+      row.querySelector('select').setAttribute('aria-label', '第 ' + (index + 1) + ' 項');
+      row.querySelector('[data-move="-1"]').disabled = index === 0;
+      row.querySelector('[data-move="1"]').disabled = index === rows.length - 1;
+    });
+  }
+  form.querySelectorAll('.roster').forEach(updatePositions);
   form.addEventListener('click', event => {
     const control = event.target.closest('button');
     const field = control?.closest('[data-roster]');
     if (!field) return;
-    if (control.hasAttribute('data-add')) field.querySelector('.roster').append(field.querySelector('template').content.cloneNode(true));
+    const list = field.querySelector('.roster');
+    if (control.hasAttribute('data-add')) {
+      list.append(field.querySelector('template').content.cloneNode(true));
+      updatePositions(list);
+      list.lastElementChild.querySelector('select').focus();
+      return;
+    }
     const row = control.closest('.roster-row');
     if (!row) return;
     if (control.hasAttribute('data-remove')) row.remove();
-    if (control.dataset.move === '-1' && row.previousElementSibling) row.before(row.previousElementSibling);
-    if (control.dataset.move === '1' && row.nextElementSibling) row.after(row.nextElementSibling);
+    if (control.dataset.move === '-1') row.previousElementSibling?.before(row);
+    if (control.dataset.move === '1') row.nextElementSibling?.after(row);
+    updatePositions(list);
+    if (control.dataset.move) (control.disabled ? row.querySelector('select') : control).focus();
   });
 }
 
 // 讀取表單，轉換布林值、數字及有順序的清單欄位。
 export function formValue(form) {
   const result = Object.fromEntries(new FormData(form));
-  for (const field of form.querySelectorAll('input[type=checkbox]')) result[field.name] = field.checked;
+  for (const field of form.querySelectorAll('input[type=checkbox][name]')) result[field.name] = field.checked;
   for (const field of form.querySelectorAll('input[type=number]')) result[field.name] = Number(field.value);
   for (const field of form.querySelectorAll('[data-roster]')) {
     result[field.dataset.roster] = [...field.querySelectorAll('.roster select')].map(item => item.value).filter(Boolean);
   }
+  const members = form.querySelector('[data-members]');
+  if (members) result.members = [...members.querySelectorAll('[data-selected-id]')].map(item => item.dataset.selectedId);
+  const envs = form.querySelector('[data-environments]');
+  if (envs) result.envs = [...envs.querySelectorAll('input:checked')].map(item => item.value);
   return result;
 }
 
 // 將資料清單轉成 ID 和顯示名稱的選項。
 const listed = values => values.map(item => [item.id, item.name || item.username]);
-// 用相同文字作為選項值和標籤。
-const values = choices => choices.map(choice => [choice, choice]);
+// 原生下拉選單以純文字標示可提權的主機。
+export function hostOption(host) {
+  return host ? host.name + (host.rootEnabled ? ' [root]' : '') : '—';
+}
+
+// 依服務的所在主機提供環境與提權標記，保留原始 ID 供提交。
+export function targetPicker(config, target, name, label, selected = [], groups = []) {
+  const multiple = name === 'members';
+  const hosts = new Map(config.hosts.map(host => [host.id, host]));
+  const records = target === 'host' ? config.hosts : config.services;
+  const choices = records.map(item => {
+    const host = target === 'host' ? item : hosts.get(item.hostId);
+    const text = target === 'host' ? hostOption(host) : item.name + ' · ' + hostOption(host);
+    return { id: name === 'selection' ? 'single:' + item.id : item.id, text, env: host.env };
+  });
+  const selectedIds = new Set(selected);
+  const byId = new Map(choices.map(item => [item.id, item]));
+  const groupChoices = groups.map(group => ({ id: 'group:' + group.id, text: group.name + '（' + group.members.length + ' 項）' }));
+  const type = target === 'host' ? '主機' : '服務';
+  const switcher = groups.length ? '<div class="actions" data-target-mode>' +
+    '<button type="button" class="btn btn-outline-secondary" data-mode="single" aria-pressed="true">單一' + type + '</button>' +
+    '<button type="button" class="btn btn-outline-secondary" data-mode="group" aria-pressed="false">已存群組</button></div>' : '';
+  const picked = multiple ? '<div class="actions" data-picked>' + selected.map(id => {
+    const item = byId.get(id);
+    return item ? memberButton(id, item.text + ' · ' + item.env) : '';
+  }).join('') + '</div>' : '';
+  const rows = [...choices, ...groupChoices].map(({ id, text, env }) =>
+    '<label class="check picker-row" data-env="' + html(env) + '"' + (env ? '' : ' hidden') + '>' +
+    '<input type="' + (multiple ? 'checkbox' : 'radio') + '"' + (multiple ? '' : ' name="' + name + '"') +
+    (name === 'hostId' ? ' required' : '') + ' value="' + html(id) + '"' + (selectedIds.has(id) ? ' checked' : '') + '>' +
+    '<span>' + html(text) + (env ? ' · ' + html(env) : '') + '</span></label>').join('');
+  return '<fieldset class="field full target-picker" data-picker' + (multiple ? ' data-members' : '') + '>' +
+    '<legend>' + html(label) + '</legend>' + switcher +
+    '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋名稱" placeholder="搜尋名稱">' +
+    '<select class="form-select" aria-label="篩選環境" data-env-filter>' + option('', '全部環境', '') +
+    options(config.environments.map(env => [env, env])) + '</select></div>' +
+    '<div class="tool-row"><span class="muted" role="status" data-picked-summary></span>' +
+    (multiple ? '<button type="button" class="btn btn-outline-secondary" data-select-all>勾選篩選結果</button>' : '') + '</div>' +
+    picked + '<div class="picker-list">' + rows + '<p class="muted" data-empty hidden>找不到符合的項目。</p></div>' +
+    '<p class="text-danger" role="alert" data-picker-error hidden></p></fieldset>';
+}
+
+// 已選成員依加入順序排列，可直接點選移除。
+function memberButton(id, label) {
+  return '<button type="button" class="pill" data-selected-id="' + html(id) + '" aria-label="移除 ' +
+    html(label) + '">' + html(label) + ' ×</button>';
+}
+
+// 搜尋和篩選只改變可見項目，已選成員仍保留在清單上方。
+export function configureTargetPicker(form) {
+  const picker = form.querySelector('[data-picker]');
+  if (!picker) return;
+  const search = picker.querySelector('input[type=search]');
+  const environment = picker.querySelector('[data-env-filter]');
+  const rows = [...picker.querySelectorAll('.picker-row')];
+  const inputs = new Map(rows.map(row => {
+    const input = row.querySelector('input');
+    return [input.value, input];
+  }));
+  const summary = picker.querySelector('[data-picked-summary]');
+  const picked = picker.querySelector('[data-picked]');
+  const selectAll = picker.querySelector('[data-select-all]');
+  const error = picker.querySelector('[data-picker-error]');
+  const modes = picker.querySelectorAll('[data-mode]');
+  let groupMode = false;
+
+  // 更新選取摘要和可見範圍，避免篩選時遺失選擇。
+  function refresh() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const env = environment.value;
+    environment.hidden = groupMode;
+    for (const row of rows) {
+      const inMode = groupMode ? !row.dataset.env : Boolean(row.dataset.env);
+      const inEnvironment = !env || row.dataset.env === env;
+      row.hidden = !inMode || !inEnvironment || !row.textContent.toLocaleLowerCase().includes(query);
+    }
+    const visible = rows.filter(row => !row.hidden);
+    picker.querySelector('[data-empty]').hidden = visible.length > 0;
+    error.hidden = true;
+    if (picked) {
+      summary.textContent = '已選 ' + picked.children.length + ' / 100 項';
+      selectAll.disabled = !visible.some(row => !row.querySelector('input').checked);
+    } else {
+      const selected = picker.querySelector('input[type=radio]:checked');
+      summary.textContent = selected ? '已選 ' + selected.closest('label').textContent : '請選擇一項';
+    }
+  }
+
+  // 批次加入前先檢查上限，避免只加入部分結果。
+  function addMembers(items) {
+    if (picked.children.length + items.length > 100) {
+      items.forEach(input => { input.checked = false; });
+      error.textContent = '群組最多 100 項，請縮小篩選範圍或移除部分成員。';
+      error.hidden = false;
+      return;
+    }
+    for (const input of items) {
+      input.checked = true;
+      picked.insertAdjacentHTML('beforeend', memberButton(input.value, input.closest('label').textContent));
+    }
+    refresh();
+  }
+
+  search.addEventListener('input', refresh);
+  environment.addEventListener('change', refresh);
+  picker.addEventListener('change', event => {
+    const input = event.target;
+    if (input.type === 'radio') refresh();
+    if (input.type !== 'checkbox') return;
+    if (input.checked) return addMembers([input]);
+    [...picked.children].find(item => item.dataset.selectedId === input.value)?.remove();
+    refresh();
+  });
+  selectAll?.addEventListener('click', () => {
+    addMembers(rows.filter(row => !row.hidden).map(row => row.querySelector('input')).filter(input => !input.checked));
+  });
+  picked?.addEventListener('click', event => {
+    const item = event.target.closest('[data-selected-id]');
+    if (!item) return;
+    inputs.get(item.dataset.selectedId).checked = false;
+    item.remove();
+    refresh();
+  });
+  for (const button of modes) {
+    button.addEventListener('click', () => {
+      if (button.getAttribute('aria-pressed') === 'true') return;
+      groupMode = button.dataset.mode === 'group';
+      for (const mode of modes) mode.setAttribute('aria-pressed', String(mode === button));
+      search.value = environment.value = '';
+      const selected = picker.querySelector('input[type=radio]:checked');
+      if (selected) {
+        selected.checked = false;
+        selected.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      refresh();
+    });
+  }
+  refresh();
+}
+
+// 環境授權只需勾選，無須指定順序。
+function environmentChecks(label, environments, selected = []) {
+  return '<fieldset class="full field" data-environments><legend>' + html(label) + '</legend><div class="actions">' +
+    environments.map(env => '<label class="check"><input type="checkbox" value="' + html(env) + '"' +
+      (selected.includes(env) ? ' checked' : '') + '><span>' + html(env) + '</span></label>').join('') + '</div></fieldset>';
+}
 export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼', su: 'su root 密碼' };
 export const names = {
   hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料', groups: '群組', suites: '命令群',
@@ -191,10 +358,6 @@ function templateEditor(config, item, target) {
   const mode = item.mode || (item.id && target === 'service' ? 'service' : 'ssh');
   const fields = item.fields || (item.id && target === 'host' && !item.mode ? [{ name: '結果', parser: item.parser || 'text', selector: item.selector }] : []);
   const condition = item.condition || { type: 'default' };
-  const candidates = config[target === 'host' ? 'hosts' : 'services'].map(record => {
-    const host = target === 'host' ? record : config.hosts.find(item => item.id === record.hostId);
-    return [record.id, record.name + ' · ' + (target === 'service' ? host?.name + ' · ' : '') + host?.env];
-  });
   const modes = [['ssh', 'SSH Shell Script / curl'], ['http', 'HTTP Request']];
   if (target === 'service') modes.push(['service', '內建服務健康檢查']);
   return '<section class="full settings-section form-grid"><h2 class="panel-title full">執行方式</h2>' +
@@ -228,7 +391,7 @@ function templateEditor(config, item, target) {
     '<div data-condition-expected>' + input('conditionExpected', '預期值', condition.expected, 'text', false) + '</div>' +
     '<p class="full muted">文字及欄位判定也要求命令正常退出或 HTTP 2xx。</p></section>' +
     '<section class="full settings-section"><h2 class="panel-title">測試與預覽</h2><div class="form-grid settings-body">' +
-    select('testTarget', '實際測試目標', candidates, '', true) +
+    targetPicker(config, target, 'testTarget', '實際測試目標') +
     '<div class="actions"><button type="button" class="btn btn-outline-secondary" data-test-template>執行測試</button></div>' +
     '<p class="full muted" data-template-test-message role="status">可先貼上範例輸出預覽，或選擇一個目標實際執行尚未儲存的模板。</p>' +
     '<div class="full" data-template-test-result></div><div class="full template-preview" data-template-sample>' +
@@ -239,13 +402,13 @@ function templateEditor(config, item, target) {
     '<div><h3 class="panel-title">解析結果</h3><div class="settings-body" data-preview-result role="status"><p class="muted">輸入範例或執行測試後顯示。</p></div></div></div></div></section>' +
     '<details class="full settings-section"' + (!item.id ? ' open' : '') + '><summary>發布與權限</summary><div class="form-grid settings-body">' +
     input('timeout', '逾時秒數（1–120）', item.timeout ?? 15, 'number') + checkbox('published', '發布模板', item.published ?? false) +
-    roster('envs', '開放環境（留空代表不限）', values(config.environments), item.envs) +
+    environmentChecks('開放環境（未勾選代表不限）', config.environments, item.envs) +
     '<p class="full muted">發布後，符合目標、環境和提權權限的帳號可以執行。</p></div></details>';
 }
 
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
-  const envs = values(config.environments);
+  const envs = config.environments.map(env => [env, env]);
   const main = kind === 'users' ? '' : input('name', '名稱', item.name);
   const targetField = '<input type="hidden" name="target" value="' + html(target) + '">';
   switch (kind) {
@@ -266,7 +429,7 @@ export function editorFields(config, kind, item, target) {
         '</div></details>' + test;
     }
     case 'services':
-      return main + select('hostId', '所在主機', config.hosts.map(host => [host.id, host.name + ' · ' + host.env]), item.hostId) +
+      return main + targetPicker(config, 'host', 'hostId', '所在主機', [item.hostId]) +
         select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查'], ['custom', '自訂命令模板']], item.check ?? 'systemd') +
         input('address', '檢查目標', item.address) + '<p class="full muted" id="service-check-help"></p>';
     case 'credentials':
@@ -274,14 +437,9 @@ export function editorFields(config, kind, item, target) {
         '<div class="field full" data-secret="password">' + input('secret', item.id ? '新密碼（留空保留）' : '密碼', '', 'password', !item.id) + '</div>' +
         '<div class="field full" data-secret="privateKey">' + textarea('secret', item.id ? '新私鑰（留空保留）' : '私鑰', '', !item.id) +
         input('passphrase', '私鑰密語（選填）', '', 'password', false) + '</div>';
-    case 'groups': {
-      const available = config[target === 'host' ? 'hosts' : 'services'].map(record => {
-        const host = target === 'host' ? record : config.hosts.find(row => row.id === record.hostId);
-        return [record.id, target === 'host' ? record.name + ' · ' + host.env : record.name + ' · ' + host?.name];
-      });
+    case 'groups':
       return main + targetField + (config.user.role === 'admin' ? checkbox('shared', '開放給具備成員環境權限的使用者', item.shared) : '') +
-        roster('members', '群組成員', available, item.members);
-    }
+        targetPicker(config, target, 'members', '群組成員', item.members);
     case 'suites':
       return main + targetField + roster('templates', '模板執行順序',
         config.templates.filter(template => template.target === target)
@@ -295,7 +453,7 @@ export function editorFields(config, kind, item, target) {
         input('password', item.id ? '新密碼（至少 6 字元，留空保留）' : '密碼（至少 6 字元）', '', 'password', !item.id, 6) +
         '<p class="full muted" data-role-help></p>' +
         checkbox('active', '啟用帳號', item.active ?? true) + checkbox('elevated', '授權 DEV 提權', item.elevated) +
-        roster('envs', 'viewer 授權環境', envs, item.envs);
+        environmentChecks('viewer 授權環境', config.environments, item.envs);
     default:
       return '';
   }

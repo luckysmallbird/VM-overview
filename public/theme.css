@@ -59,6 +59,18 @@ button:disabled { cursor: wait; opacity: .65; }
 .pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .pill { display: inline-block; background: var(--soft); color: var(--accent-ink); border-radius: 6px; padding: 2px 8px; font-size: .88rem; text-decoration: none; overflow-wrap: anywhere; }
 a.pill:hover { background: var(--accent-soft); color: var(--accent-ink); }
+.root-badge {
+  margin-inline-start: .45rem;
+  background: #f1ebfa;
+  color: #60427f;
+  border: 1px solid #ddd0ef;
+  font-size: .8rem;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: normal;
+  vertical-align: middle;
+  white-space: nowrap;
+}
 .env-dev { background: #eaf2eb; color: #345c49; }
 .env-nxt { background: #edf3f7; color: #3c586b; }
 .env-prd { background: #faf0e8; color: #754e3e; }
@@ -126,8 +138,28 @@ pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8p
 .settings-section [data-alert], .ssh-feedback { margin: 0; }
 .settings-body { margin-top: 12px; }
 .roster { display: grid; gap: 7px; }
-.roster-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.roster-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.roster-row [data-position] { min-width: 1.8rem; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
 .roster-row select { flex: 1 1 12rem; }
+.target-picker { min-width: 0; gap: 10px; }
+.picker-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.picker-filters input { flex: 1 1 14rem; }
+.picker-filters select { flex: 1 1 9rem; max-width: 14rem; }
+.target-picker [aria-pressed="true"], .picker-row:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+.picker-list { max-height: 16rem; overflow: auto; border: 1px solid var(--bs-border-color); border-radius: 10px; }
+.picker-row { padding: 9px 12px; cursor: pointer; }
+.picker-row + .picker-row { border-top: 1px solid var(--bs-border-color); }
+.picker-row:hover { background: var(--soft); }
+.picker-row input { flex-shrink: 0; }
+.picker-row span, [data-picked-summary] { overflow-wrap: anywhere; }
+.target-picker [data-picked] { max-height: 8rem; overflow-y: auto; }
+.target-picker [data-picked] button { border: 1px solid var(--accent-border); }
+.target-picker [data-picked] button:hover { background: var(--accent-soft); }
+.target-picker p { margin: 0; padding: 8px 12px; }
 .code-input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .92rem; line-height: 1.6; resize: vertical; }
 .output-fields { display: grid; gap: 12px; }
 .template-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 18px; align-items: start; }
