@@ -115,6 +115,83 @@ function collect(client, command, password, signal, diagnosis) {
   });
 }
 
+// 只在確認關閉回顯並收到 su 密碼提示後送出一次密碼。
+function collectSu(client, command, password, signal, diagnosis) {
+  const token = 'VM_SU_' + randomBytes(16).toString('hex');
+  const ready = token + '_READY\n';
+  const start = token + '_START\n';
+  const end = '\n' + token + '_END\n';
+  const script = [
+    'test "$(id -u)" = 0 || exit 1',
+    'printf "\\n%s\\n" ' + shellQuote(start.trim()),
+    'sh -c ' + shellQuote(command) + ' </dev/null',
+    'status=$?',
+    'printf "\\n%s\\n" ' + shellQuote(end.trim()),
+    'exit "$status"',
+  ].join('\n');
+  const invocation = 'stty -echo && printf "\\n%s\\n" ' + shellQuote(ready.trim()) +
+    ' && LC_ALL=C su root -c ' + shellQuote(script);
+  const pty = { term: 'dumb', modes: { ECHO: 0, ECHONL: 0 } };
+  return new Promise((resolve, reject) => {
+    diagnosis.waitingForSu = true;
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    client.once('end', () => reject(new ExecutionError('connection', 'SSH 連線在取得結果前關閉。')));
+    client.exec(invocation, { pty }, (error, stream) => {
+      if (error) return reject(new ExecutionError('privilege', '無法開啟 su root 所需的 SSH 終端機或執行命令。'));
+      let output = '';
+      let size = 0;
+      stream.setEncoding('utf8');
+      stream.stderr.setEncoding('utf8');
+      // 終端機的換行可能拆成兩個封包，先累積再比對提示和標記。
+      function append(data) {
+        if (signal.aborted) return;
+        size += Buffer.byteLength(data);
+        if (size > outputLimit) {
+          reject(new ExecutionError('output-limit', '命令輸出超過 64 KiB。'));
+          stream.close();
+          return;
+        }
+        output = (output + data).replaceAll('\r\n', '\n');
+        const offset = output.indexOf(ready);
+        if (offset < 0 || diagnosis.promptMatched || output.includes(start)) return;
+        const prompt = output.slice(offset + ready.length);
+        if (!/(?:^|\n)[ \t]*(?:password|密碼|密码|パスワード)[：:][ \t]*$/i.test(prompt)) return;
+        diagnosis.promptMatched = true;
+        stream.write(password + '\n');
+        diagnosis.passwordSent = true;
+      }
+      stream.on('data', append);
+      stream.stderr.on('data', append);
+      stream.on('error', reject);
+      stream.on('close', exitCode => {
+        diagnosis.waitingForSu = false;
+        if (!Number.isInteger(exitCode)) return reject(new ExecutionError('command', 'SSH 未回傳退出碼。'));
+        diagnosis.exitCode = exitCode;
+        const first = output.indexOf(start);
+        const last = output.lastIndexOf(end);
+        if (first < 0 || last < first + start.length) {
+          return reject(new ExecutionError('privilege', suFailure(output, diagnosis, first >= 0)));
+        }
+        resolve({ stdout: output.slice(first + start.length, last), stderr: '', exitCode });
+      });
+    });
+  });
+}
+
+// 只回傳固定訊息，登入提示與驗證過程不會寫入執行紀錄。
+function suFailure(output, diagnosis, started) {
+  if (started) return '已取得 root 身分，但命令未完整結束。';
+  if (/authentication failure|authentication failed|incorrect password|sorry, try again|驗證失敗/i.test(output)) {
+    return '主機拒絕 su root 驗證。請確認 root 密碼及帳號是否允許切換身分。';
+  }
+  if (/permission denied|not allowed|access denied|account is locked/i.test(output)) {
+    return '主機拒絕切換到 root。請確認帳號權限及主機的 su 規則。';
+  }
+  if (/stty:|not a tty/i.test(output)) return '無法關閉終端機回顯，為保護密碼已停止提權。';
+  if (!diagnosis.promptMatched) return '未辨識到 su root 的密碼提示。請確認主機是否允許 su root -c 或使用自訂提示。';
+  return '未取得 root 身分。請確認主機是否允許 su root -c，或僅允許互動式 su root。';
+}
+
 // 將輸出中的憑證原文與各行內容遮蔽。
 function redact(value, secrets) {
   let result = value;
@@ -178,15 +255,23 @@ async function withSshRoute(store, config, host, signal, action, discover = fals
 async function runSsh(store, config, host, command, elevated, signal, diagnosis) {
   return withSshRoute(store, config, host, signal, async (client, secrets) => {
     if (diagnosis) diagnosis.sshConnected = true;
-    let sudoPassword;
-    if (elevated && host.sudoCredentialId) {
-      sudoPassword = secretFor(store, config, host.sudoCredentialId).value;
-      secrets.push(sudoPassword);
+    const useSu = elevated && host.suCredentialId;
+    const credentialId = elevated && (host.suCredentialId || host.sudoCredentialId);
+    let password;
+    if (credentialId) {
+      const credential = secretFor(store, config, credentialId);
+      if (credential.kind !== (useSu ? 'su' : 'sudo') || !credential.value) {
+        throw new ExecutionError('configuration', '提權密碼與主機設定不符。');
+      }
+      password = credential.value;
+      secrets.push(password);
     }
-    const invocation = elevated && !sudoPassword ? 'sudo -n -- sh -c ' + shellQuote(command) : command;
+    const invocation = elevated && !password ? 'sudo -n -- sh -c ' + shellQuote(command) : command;
     try {
       signal.throwIfAborted();
-      const result = await collect(client, invocation, sudoPassword, signal, diagnosis);
+      const result = useSu
+        ? await collectSu(client, command, password, signal, diagnosis || {})
+        : await collect(client, invocation, password, signal, diagnosis);
       if (diagnosis) return result;
       result.stdout = redact(result.stdout, secrets);
       result.stderr = redact(result.stderr, secrets);
@@ -222,9 +307,9 @@ function sudoFailure(result, diagnosis, marker) {
 }
 
 // 只比對本次測試的 UID，避免登入訊息或其他輸出干擾判斷。
-async function testSudo(store, config, target, signal) {
+async function testElevation(store, config, target, signal) {
   const diagnosis = {
-    sshConnected: false, usesPassword: Boolean(target.sudoCredentialId),
+    sshConnected: false, usesPassword: Boolean(target.suCredentialId || target.sudoCredentialId),
     promptMatched: false, passwordSent: false, exitCode: null,
   };
   const marker = 'VM_UID_' + randomBytes(16).toString('hex') + '=';
@@ -235,9 +320,15 @@ async function testSudo(store, config, target, signal) {
     if (result.exitCode === 0 && result.stdout.split(/\r?\n/).includes(marker + '0')) {
       return { ok: true, diagnosis };
     }
-    return { ok: false, diagnosis, error: sudoFailure(result, diagnosis, marker) };
+    const error = target.suCredentialId ? 'su root 已執行，但未能確認身分為 root（UID 0）。'
+      : sudoFailure(result, diagnosis, marker);
+    return { ok: false, diagnosis, error };
   } catch (error) {
-    let message = error instanceof ExecutionError ? error.message : '無法完成 sudo 測試。請確認登入資料及主機設定。';
+    let message = error instanceof ExecutionError ? error.message : '無法完成提權測試。請確認登入資料及主機設定。';
+    if (error.code === 'timeout' && diagnosis.waitingForSu) {
+      message = diagnosis.promptMatched ? '已送出 root 密碼，等待 su root 測試結果逾時。'
+        : '等待 su root 密碼提示逾時。請確認是否使用自訂提示或需要互動式登入。';
+    }
     if (error.code === 'timeout' && diagnosis.waitingForSudo) {
       message = diagnosis.usesPassword && !diagnosis.promptMatched
         ? '等待 sudo 提示逾時。主機可能使用自訂提示，密碼尚未送出。'
@@ -246,6 +337,7 @@ async function testSudo(store, config, target, signal) {
     return { ok: false, diagnosis, error: message };
   } finally {
     delete diagnosis.waitingForSudo;
+    delete diagnosis.waitingForSu;
   }
 }
 
@@ -254,7 +346,7 @@ export async function testSsh(store, config, target, discover, elevated = false)
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', 'SSH 連線逾時。請確認位址、埠號及跳板路徑。')), 20000);
   try {
-    if (elevated) return await testSudo(store, config, target, controller.signal);
+    if (elevated) return await testElevation(store, config, target, controller.signal);
     const result = await withSshRoute(store, config, target, controller.signal, () => ({ ok: true }), discover);
     return discover ? { fingerprint: result } : result;
   } finally {
@@ -464,13 +556,13 @@ export async function execute(store, config, candidate, template) {
     }
 
     if (template.mode === 'ssh') {
-      if (template.elevated && output.exitCode !== 0 && /sudo:|incorrect password/i.test(output.stderr)) {
+      if (template.elevated && !host.suCredentialId && output.exitCode !== 0 && /sudo:|incorrect password/i.test(output.stderr)) {
         throw new ExecutionError('privilege', '提權執行失敗。');
       }
       return { ...output, ...await evaluateOutput(output, template, mode) };
     }
     if (output.exitCode !== 0) {
-      const sudoError = template.elevated && /sudo:|incorrect password/i.test(output.stderr);
+      const sudoError = template.elevated && !host.suCredentialId && /sudo:|incorrect password/i.test(output.stderr);
       throw new ExecutionError(sudoError ? 'privilege' : 'command', sudoError ? '提權執行失敗。' : '命令回傳錯誤。');
     }
     const value = await parseOutput(output.stdout, mode === 'service' ? 'text' : template.parser, template.selector);

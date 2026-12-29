@@ -80,7 +80,7 @@ export function formValue(form) {
 const listed = values => values.map(item => [item.id, item.name || item.username]);
 // 用相同文字作為選項值和標籤。
 const values = choices => choices.map(choice => [choice, choice]);
-export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼' };
+export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼', su: 'su root 密碼' };
 export const names = {
   hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料', groups: '群組', suites: '命令群',
   templates: '命令模板', users: '使用者',
@@ -88,7 +88,7 @@ export const names = {
 
 // 依登入方式建立選項，名稱已表明是登入密碼時直接顯示全名。
 export function sshOptions(credentials, method) {
-  const label = method === 'password' ? '密碼' : method === 'sudo' ? 'sudo 密碼' : '私鑰';
+  const label = method === 'password' ? '密碼' : method === 'su' ? 'root 密碼' : method === 'sudo' ? 'sudo 密碼' : '私鑰';
   return credentials.filter(item => item.kind === method).map(item => [
     item.id, item.name.endsWith(method === 'password' ? '登入密碼' : label) ? item.name : item.name + '（' + label + '）',
   ]);
@@ -98,9 +98,9 @@ export function sshOptions(credentials, method) {
 export function sshCredentialName(hostName, username, method) {
   const host = hostName.trim();
   if (method === 'privateKey') return host;
-  const account = username.trim();
+  const account = method === 'su' ? 'root' : username.trim();
   if (!host && !account) return '';
-  const suffix = method === 'sudo' ? 'sudo 密碼' : '登入密碼';
+  const suffix = method === 'sudo' ? 'sudo 密碼' : method === 'su' ? '密碼' : '登入密碼';
   const available = 100 - suffix.length - 1;
   const accountLimit = host ? Math.max(Math.floor(available / 2), available - host.length - 1) : available;
   const accountPart = account.slice(0, accountLimit).trimEnd();
@@ -119,7 +119,7 @@ function inlineCredential(formId, label, usesKey) {
     '<fieldset class="full form-grid settings-section" id="' + fieldsId + '" data-ssh-fields hidden disabled>' +
     '<legend>新增' + label + '</legend><div class="full" role="alert" data-alert hidden></div>' +
     '<label class="field full"><span>資料名稱</span><input class="form-control" name="name"' + owner + ' required></label>' +
-    '<label class="field full" data-ssh-password><span>' + (usesKey ? 'SSH 登入密碼' : 'sudo 提權密碼') + '</span>' +
+    '<label class="field full" data-ssh-password><span>' + (usesKey ? 'SSH 登入密碼' : label.trim()) + '</span>' +
     '<input class="form-control" name="secret" type="password"' + owner + ' autocomplete="new-password" required></label>' +
     (usesKey ? '<div class="full form-grid" data-ssh-key hidden>' +
       '<label class="field full"><span>SSH 私鑰</span><textarea class="form-control" name="secret"' + owner + ' rows="4" required disabled></textarea></label>' +
@@ -138,18 +138,20 @@ function sshLogin(credentials, credentialId) {
     inlineCredential('ssh-credential-form', ' SSH 登入資料', true) + '</div></div>';
 }
 
-// 明確區分不提權、免密碼提權及需要密碼的 sudo。
-function sudoSettings(config, item) {
-  const mode = !item.sudo ? 'off' : item.sudoCredentialId ? 'password' : 'passwordless';
-  return '<div class="full settings-section" data-sudo-settings><div class="form-grid">' +
-    select('sudoMode', 'sudo 提權方式', [['off', '不使用 sudo'], ['passwordless', '免密碼 sudo'], ['password', '使用 sudo 密碼']], mode) +
-    '<div class="full form-grid" data-credential-picker="sudo"' + (mode === 'password' ? '' : ' hidden') + '>' +
-    select('sudoCredentialId', 'sudo 提權密碼', sshOptions(config.credentials, 'sudo'), item.sudoCredentialId) +
-    inlineCredential('sudo-credential-form', ' sudo 密碼', false) + '</div>' +
-    '<p class="full muted ssh-feedback">sudo 密碼通常是 SSH 登入帳號在主機上輸入的密碼。選好方式後可獨立測試提權。</p>' +
-    '<div class="full"><button class="btn btn-outline-secondary" type="button" data-test-sudo>測試 sudo 提權</button></div>' +
-    '<p class="full muted ssh-feedback" role="status" data-sudo-status hidden></p>' +
-    '<div class="full" data-sudo-feedback><div role="alert" data-alert hidden></div></div>' +
+// 根據主機設定顯示提權方式，並讓管理員在同一頁測試。
+function elevationSettings(config, item) {
+  const mode = item.suCredentialId ? 'su' : !item.sudo ? 'off' : item.sudoCredentialId ? 'sudo' : 'passwordless';
+  const credential = mode === 'su' ? item.suCredentialId : item.sudoCredentialId;
+  const label = mode === 'su' ? 'root 密碼' : 'sudo 密碼';
+  return '<div class="full settings-section" data-elevation-settings><div class="form-grid">' +
+    select('elevationMode', '提權方式', [['off', '不提權'], ['su', '使用 su root 提權'], ['passwordless', '免密碼 sudo'], ['sudo', '使用 sudo 密碼']], mode) +
+    '<div class="full form-grid" data-credential-picker="elevation"' + (credential ? '' : ' hidden') + '>' +
+    select('elevationCredentialId', label, sshOptions(config.credentials, mode), credential) +
+    inlineCredential('elevation-credential-form', ' ' + label, false) + '</div>' +
+    '<p class="full muted ssh-feedback" data-elevation-help></p>' +
+    '<div class="full"><button class="btn btn-outline-secondary" type="button" data-test-elevation>測試提權</button></div>' +
+    '<p class="full muted ssh-feedback" role="status" data-elevation-status hidden></p>' +
+    '<div class="full" data-elevation-feedback><div role="alert" data-alert hidden></div></div>' +
     '</div></div>';
 }
 
@@ -199,7 +201,8 @@ function templateEditor(config, item, target) {
     input('name', '模板名稱', item.name) + select('mode', '執行類型', modes, mode) +
     '<fieldset class="full form-grid" data-template-mode="ssh">' +
     select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
-    checkbox('elevated', '以 sudo 執行', item.elevated) +
+    checkbox('elevated', '以 root 身分執行', item.elevated) +
+    '<p class="full muted">依各主機的提權設定執行。使用 su root 時，標準輸出和錯誤訊息會合併在 stdout。</p>' +
     '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
     '<p class="full muted">在目標主機上執行，可直接貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</p>' +
     '<details class="full"><summary>可用的 Shell 變數</summary><p class="muted">請以雙引號包住變數，例如 <code>"$VM_HOST"</code>。<br><code>$VM_HOST</code> 主機位址、<code>$VM_HOST_NAME</code> 主機名稱、<code>$VM_ENV</code> 環境' +
@@ -258,7 +261,7 @@ export function editorFields(config, kind, item, target) {
         roster('jumps', '前置跳板順序', listed(config.jumps.filter(jump => jump.id !== item.id))) + '</div></details>' + test;
       return base + '<details class="full settings-section"><summary>進階連線設定</summary><div class="form-grid settings-body">' +
         '<p class="full muted">按實際連線順序加入跳板，從離網站最近的一台開始。可直連時留空。</p>' +
-        roster('jumps', '跳板順序', listed(config.jumps), item.jumps) + sudoSettings(config, item) +
+        roster('jumps', '跳板順序', listed(config.jumps), item.jumps) + elevationSettings(config, item) +
         '</div></details>' + test;
     }
     case 'services':

@@ -229,7 +229,7 @@ function runForm(container, target, record) {
       const { options: available, reasons } = await api('runs/options', 'POST', requested(selection.value));
       if (request !== version) return;
       const choices = available.map(item => [item.type + ':' + item.id,
-        item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（sudo）' : '')]);
+        item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（root）' : '')]);
       const current = choices.length === 1 ? choices[0][0] : '';
       preset.innerHTML = option('', '請選擇', current) + options(choices, current);
       preset.disabled = !choices.length;
@@ -314,11 +314,11 @@ function groupPage(main, target, id) {
   attachDelete(main, 'groups', () => groupPage(main));
 }
 
-// 在同頁新增 SSH 或 sudo 的登入資料，成功後選用該筆資料。
-function configureCredentialPicker(form, credentialForm, sudo = false) {
-  const picker = form.querySelector(sudo ? '[data-credential-picker="sudo"]' : '[data-credential-picker="ssh"]');
-  const method = form.elements[sudo ? 'sudoMode' : 'sshMethod'];
-  const selection = form.elements[sudo ? 'sudoCredentialId' : 'credentialId'];
+// 在同頁新增 SSH 或提權 的登入資料，成功後選用該筆資料。
+function configureCredentialPicker(form, credentialForm, elevation = false) {
+  const picker = form.querySelector(elevation ? '[data-credential-picker="elevation"]' : '[data-credential-picker="ssh"]');
+  const method = form.elements[elevation ? 'elevationMode' : 'sshMethod'];
+  const selection = form.elements[elevation ? 'elevationCredentialId' : 'credentialId'];
   const fields = picker.querySelector('[data-ssh-fields]');
   const add = picker.querySelector('[data-add-ssh]');
   const cancel = picker.querySelector('[data-cancel-ssh]');
@@ -328,8 +328,8 @@ function configureCredentialPicker(form, credentialForm, sudo = false) {
   const name = credentialForm.elements.name;
   const password = fields.querySelector('[data-ssh-password]');
   const key = fields.querySelector('[data-ssh-key]');
-  // sudo 區塊只有一種可儲存的資料類型。
-  const selectedKind = () => sudo ? 'sudo' : method.value;
+  const selectedKind = () => method.value;
+  const needsPassword = () => ['su', 'sudo'].includes(method.value);
   const selections = new Map([[selectedKind(), selection.value]]);
   const credentials = config.credentials;
   let suggestedName = '';
@@ -349,8 +349,19 @@ function configureCredentialPicker(form, credentialForm, sudo = false) {
     const selected = selections.get(kind) || '';
     selection.innerHTML = option('', '請選擇', selected) + options(choices, selected);
     empty.hidden = choices.length > 0;
-    if (sudo) {
-      picker.hidden = method.value !== 'password';
+    if (elevation) {
+      const label = kind === 'su' ? 'root 密碼' : 'sudo 密碼';
+      const help = {
+        off: '一般命令會以 SSH 登入帳號執行。',
+        su: '先以 SSH 帳號登入，再用 root 帳號的密碼執行 su root。請先測試提權，再儲存主機設定。',
+        sudo: '請選用 SSH 登入帳號執行 sudo 時所需的密碼。',
+        passwordless: '主機須允許此 SSH 帳號免密碼執行 sudo。',
+      };
+      form.querySelector('[data-elevation-help]').textContent = help[kind];
+      selection.closest('label').querySelector('span').textContent = label;
+      add.textContent = fields.querySelector('legend').textContent = '新增 ' + label;
+      password.querySelector('span').textContent = label;
+      picker.hidden = !needsPassword();
       selection.disabled = picker.hidden;
       return;
     }
@@ -390,7 +401,7 @@ function configureCredentialPicker(form, credentialForm, sudo = false) {
   method.addEventListener('change', () => {
     const draftName = name.value;
     credentialForm.reset();
-    if (sudo && method.value !== 'password' && !fields.hidden) showFields(false);
+    if (elevation && !fields.hidden) showFields(false);
     else if (!fields.hidden) {
       name.value = draftName;
       updateSuggestedName();
@@ -432,7 +443,7 @@ function configureCredentialPicker(form, credentialForm, sudo = false) {
       submit.disabled = false;
       cancel.disabled = false;
       method.disabled = false;
-      selection.disabled = sudo && method.value !== 'password';
+      selection.disabled = elevation && !needsPassword();
       if (saved) {
         selection.dispatchEvent(new Event('change', { bubbles: true }));
         feedback.hidden = false;
@@ -559,16 +570,21 @@ function configureSshTest(form, kind) {
   };
 }
 
-// 將提權選項轉成主機設定使用的欄位。
-function applySudoMode(data) {
-  data.sudo = data.sudoMode !== 'off';
-  if (data.sudoMode !== 'password') data.sudoCredentialId = '';
-  else if (!data.sudoCredentialId) throw new Error('請先選擇或新增 sudo 密碼。');
-  delete data.sudoMode;
+// 只送出所選提權方式的憑證，避免將舊密碼帶入另一種方式。
+function applyElevation(data) {
+  const { elevationMode: mode, elevationCredentialId: id } = data;
+  if (['su', 'sudo'].includes(mode) && !id) {
+    throw new Error('請先選擇或新增 ' + (mode === 'su' ? 'root' : 'sudo') + ' 密碼。');
+  }
+  data.sudo = mode === 'sudo' || mode === 'passwordless';
+  data.sudoCredentialId = mode === 'sudo' ? id : '';
+  if (mode === 'su') data.suCredentialId = id;
+  delete data.elevationMode;
+  delete data.elevationCredentialId;
 }
 
 // 顯示提權測試的各個階段，讓管理員確認密碼是否已傳送。
-function sudoSummary(diagnosis) {
+function elevationSummary(diagnosis) {
   const login = diagnosis.sshConnected ? 'SSH 已登入' : 'SSH 未連線';
   const prompt = diagnosis.promptMatched ? '已收到指定提示' : '未收到指定提示';
   const password = diagnosis.passwordSent ? '密碼已送出' : '密碼未送出';
@@ -576,23 +592,23 @@ function sudoSummary(diagnosis) {
   return [login, auth, '退出碼 ' + (diagnosis.exitCode ?? '未取得')].join(' · ');
 }
 
-// 使用已確認的主機指紋獨立測試 sudo，避免顯示過期結果。
-function configureSudoTest(form, verifySsh) {
-  const section = form.querySelector('[data-sudo-settings]');
-  const button = section.querySelector('[data-test-sudo]');
-  const status = section.querySelector('[data-sudo-status]');
-  const feedback = section.querySelector('[data-sudo-feedback]');
+// 使用已確認的主機指紋獨立測試提權，避免顯示過期結果。
+function configureElevationTest(form, verifySsh) {
+  const section = form.querySelector('[data-elevation-settings]');
+  const button = section.querySelector('[data-test-elevation]');
+  const status = section.querySelector('[data-elevation-status]');
+  const feedback = section.querySelector('[data-elevation-feedback]');
   let pending = false;
-  // 辨識會影響提權測試的 SSH 路徑、登入與 sudo 欄位。
+  // 辨識會影響提權測試的 SSH 路徑、登入與提權欄位。
   const signature = () => {
     const data = formValue(form);
     return JSON.stringify([data.host, data.port, data.jumps, data.username, data.credentialId,
-      data.fingerprint, data.sudoMode, data.sudoCredentialId]);
+      data.fingerprint, data.elevationMode, data.elevationCredentialId]);
   };
   let current = signature();
   // 更新按鈕可用狀態，連線資料有變更時清除先前結果。
   function sync() {
-    button.disabled = pending || form.elements.sudoMode.value === 'off';
+    button.disabled = pending || form.elements.elevationMode.value === 'off';
     const updated = signature();
     if (updated === current) return;
     current = updated;
@@ -610,19 +626,20 @@ function configureSudoTest(form, verifySsh) {
     try {
       if (!data.username?.trim() || !data.credentialId) throw new Error('請先填寫 SSH 登入帳號並選擇登入資料。');
       verifySsh(data);
-      applySudoMode(data);
+      applyElevation(data);
       pending = true;
       sync();
       status.hidden = false;
-      status.textContent = '正在測試 sudo 提權…';
-      const result = await api('ssh/sudo', 'POST', { kind: 'hosts', ...data });
+      const method = data.suCredentialId ? 'su root' : 'sudo';
+      status.textContent = '正在測試 ' + method + ' 提權…';
+      const result = await api(data.suCredentialId ? 'ssh/su' : 'ssh/sudo', 'POST', { kind: 'hosts', ...data });
       if (signature() === atStart) {
-        status.textContent = 'sudo 提權成功（UID 0），請儲存主機設定。' + sudoSummary(result.diagnosis);
+        status.textContent = method + ' 提權成功（UID 0），請儲存主機設定。' + elevationSummary(result.diagnosis);
       }
     } catch (error) {
       if (signature() === atStart) {
         status.hidden = !error.diagnosis;
-        if (error.diagnosis) status.textContent = sudoSummary(error.diagnosis);
+        if (error.diagnosis) status.textContent = elevationSummary(error.diagnosis);
         alert(feedback, error.message);
       }
     } finally {
@@ -669,7 +686,7 @@ function configureUserEditor(form) {
     elevated.hidden = role.value !== 'dev';
     help.textContent = {
       admin: '管理員可查看和操作所有環境，也能管理帳號與設定。',
-      dev: 'DEV 操作者可查看 DEV、執行已開放的查詢。需要執行 sudo 命令時，請另外授權提權。',
+      dev: 'DEV 操作者可查看 DEV、執行已開放的查詢。需要以 root 身分執行命令時，請另外授權提權。',
       viewer: '檢視者可以查看選定環境。請至少選擇一個環境，再啟用帳號。',
     }[role.value] || '';
   }
@@ -697,14 +714,14 @@ async function renderEditor(main, kind, id, target, back) {
     panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
       '</div><div class="form-actions actions"><button type="submit" class="btn btn-primary" data-save-settings>儲存</button>' +
       action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : '') +
-      (kind === 'hosts' ? '<form id="sudo-credential-form"></form>' : ''));
+      (kind === 'hosts' ? '<form id="elevation-credential-form"></form>' : ''));
   const form = main.querySelector('#editor');
   configureRoster(form);
   if (supportsSsh) configureCredentialPicker(form, main.querySelector('#ssh-credential-form'));
   const verifySsh = supportsSsh ? configureSshTest(form, kind) : null;
   if (kind === 'hosts') {
-    configureCredentialPicker(form, main.querySelector('#sudo-credential-form'), true);
-    configureSudoTest(form, verifySsh);
+    configureCredentialPicker(form, main.querySelector('#elevation-credential-form'), true);
+    configureElevationTest(form, verifySsh);
   }
   if (kind === 'services') configureServiceEditor(form);
   if (kind === 'users') configureUserEditor(form);
@@ -728,7 +745,7 @@ async function renderEditor(main, kind, id, target, back) {
   attachSubmit(form, async data => {
     if (kind === 'templates') data = templateFormValue(form);
     verifySsh?.(data);
-    if (kind === 'hosts') applySudoMode(data);
+    if (kind === 'hosts') applyElevation(data);
     delete data.sample;
     delete data.sshMethod;
     const changedOwnPassword = kind === 'users' && id === config.user.id && Boolean(data.password);

@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
-import { canView, deleteEntity, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
+import { canView, deleteEntity, hasElevation, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
   templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
 import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh } from './execute.js';
 
@@ -100,15 +100,16 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json({ user: { id, username, role, elevated }, ...visibleConfiguration(config, req.account) });
   });
 
-  // 讓管理員取得指紋、測試 SSH 登入或 sudo 提權。
+  // 讓管理員取得指紋、測試 SSH 登入或提權。
   app.post('/api/ssh/:step', async (req, res) => {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
     const { step } = req.params;
-    if (!['fingerprint', 'test', 'sudo'].includes(step)) throw new InputError('找不到這個測試步驟。', 404);
+    if (!['fingerprint', 'test', 'sudo', 'su'].includes(step)) throw new InputError('找不到這個測試步驟。', 404);
     const discover = step === 'fingerprint';
-    const elevated = step === 'sudo';
+    const elevated = step === 'sudo' || step === 'su';
     const config = await store.configuration();
     const target = sshTestTarget(req.body, config, discover, elevated);
+    if (elevated && (step === 'su') !== Boolean(target.suCredentialId)) throw new InputError('提權方式與測試項目不符。');
     try {
       const result = await testSsh(store, config, target, discover, elevated);
       res.status(result.ok === false ? 400 : 200).json(result);
@@ -165,7 +166,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const host = record && hostFor(config, template.target, record);
     if (!host) throw new InputError('請選擇有效的測試目標。');
     if (template.envs.length && !template.envs.includes(host.env)) throw new InputError('測試目標不在模板開放的環境。');
-    if (template.elevated && !host.sudo) throw new InputError('測試主機尚未啟用 sudo 提權。');
+    if (template.elevated && !hasElevation(host)) throw new InputError('測試主機尚未啟用提權。');
     if (activeTests >= batchLimit) throw new InputError('模板測試正在執行，請稍後再試。', 429);
     activeTests += 1;
     try { res.json(await executor(store, config, { record, host }, template)); }
@@ -243,7 +244,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     }).map(result => {
       const status = run.status === 'failed' && result.status === 'queued' ? 'skipped' : result.status;
       const steps = result.steps.map(step => step.elevated && !mayReadElevated
-        ? { name: 'sudo 提權結果', status: 'restricted', checkedAt: step.checkedAt }
+        ? { name: '提權結果', status: 'restricted', checkedAt: step.checkedAt }
         : step);
       return { ...result, status, steps };
     });

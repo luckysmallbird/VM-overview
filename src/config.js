@@ -15,7 +15,7 @@ export const hostFor = (config, target, record) =>
 
 // 找出使用這筆登入資料的主機、跳板及 SSH 帳號。
 function credentialReferences(config, credentialId) {
-  const hosts = config.hosts.filter(host => host.credentialId === credentialId || host.sudoCredentialId === credentialId)
+  const hosts = config.hosts.filter(host => [host.credentialId, host.sudoCredentialId, host.suCredentialId].includes(credentialId))
     .map(({ id, name, username }) => ({ target: 'hosts', id, name, username }));
   const jumps = config.jumps.filter(jump => jump.credentialId === credentialId)
     .map(({ id, name, username }) => ({ target: 'jumps', id, name, username }));
@@ -242,7 +242,7 @@ function connection(input, config) {
   const fingerprint = string(input.fingerprint, 'SSH 主機指紋', 255, false);
   if (!/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(fingerprint)) throw new InputError('請先確認 SSH 主機指紋。');
   const credential = find(config.credentials, input.credentialId);
-  if (!credential || credential.kind === 'sudo') throw new InputError('請選擇 SSH 登入資料。');
+  if (!['password', 'privateKey'].includes(credential?.kind)) throw new InputError('請選擇 SSH 登入資料。');
   return {
     ...address, fingerprint, credentialId: credential.id,
     username: string(input.username, 'SSH 登入帳號', 100),
@@ -254,22 +254,34 @@ function sshJumps(input, config) {
   return ids(input.jumps || [], config.jumps.map(jump => jump.id), '跳板順序');
 }
 
-// 選用指定的 sudo 密碼。空值表示主機以免密碼 sudo 執行。
-function sudoCredential(input, config) {
-  return input.sudoCredentialId
+// 主機只能選一種提權方式，舊版 sudo 設定仍可直接使用。
+function elevationSettings(input, config) {
+  const sudo = input.sudo === true;
+  if (input.suCredentialId) {
+    if (sudo || input.sudoCredentialId) throw new InputError('請擇一使用 su root 或 sudo。');
+    const suCredentialId = choice(input.suCredentialId, config.credentials.filter(item => item.kind === 'su').map(item => item.id), 'root 密碼');
+    return { sudo: false, sudoCredentialId: '', suCredentialId };
+  }
+  const sudoCredentialId = sudo && input.sudoCredentialId
     ? choice(input.sudoCredentialId, config.credentials.filter(item => item.kind === 'sudo').map(item => item.id), 'sudo 提權密碼')
     : '';
+  return { sudo, sudoCredentialId };
+}
+
+// 讓模板測試、執行選單及批次派送使用相同的提權條件。
+export function hasElevation(host) {
+  return host.sudo === true || Boolean(host.suCredentialId);
 }
 
 // 依測試步驟驗證位址、跳板及登入資料。
 export function sshTestTarget(input, config, discover, elevated = false) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InputError('請提供有效的連線設定。');
   const kind = choice(input.kind, ['hosts', 'jumps'], '連線類型');
-  if (elevated && (kind !== 'hosts' || input.sudo !== true)) throw new InputError('請先在主機設定選擇 sudo 提權方式。');
+  if (elevated && (kind !== 'hosts' || !hasElevation(input))) throw new InputError('請先在主機設定選擇提權方式。');
   return {
     ...(discover ? sshAddress(input) : connection(input, config)),
     jumps: sshJumps(input, config),
-    ...(elevated ? { sudoCredentialId: sudoCredential(input, config) } : {}),
+    ...(elevated ? elevationSettings(input, config) : {}),
   };
 }
 
@@ -319,8 +331,7 @@ export async function saveEntity(store, user, kind, input, id) {
         if (kind === 'hosts') {
           record.env = choice(input.env, config.environments, '環境');
           record.jumps = sshJumps(input, config);
-          record.sudo = input.sudo === true;
-          record.sudoCredentialId = record.sudo ? sudoCredential(input, config) : '';
+          Object.assign(record, elevationSettings(input, config));
         }
         break;
       case 'services': {
@@ -338,12 +349,13 @@ export async function saveEntity(store, user, kind, input, id) {
         break;
       }
       case 'credentials': {
-        record.kind = choice(input.kind, ['password', 'privateKey', 'sudo'], '憑證類型');
+        record.kind = choice(input.kind, ['password', 'privateKey', 'sudo', 'su'], '憑證類型');
         if (old && old.kind !== record.kind) throw new InputError('請新增一筆憑證以使用不同類型。');
         record.createdAt = old ? old.createdAt : new Date().toISOString();
         const secret = typeof input.secret === 'string' ? input.secret : '';
         if (secret.length > 32000) throw new InputError('憑證過長。');
-        if (record.kind === 'sudo' && /[\r\n]/.test(secret)) throw new InputError('提權密碼不可包含換行。');
+        if (['sudo', 'su'].includes(record.kind) && /[\r\n]/.test(secret)) throw new InputError('提權密碼不可包含換行。');
+        if (record.kind === 'su' && /[\x00-\x1f\x7f]/.test(secret)) throw new InputError('root 密碼不可包含終端機控制字元。');
         if (secret) record.secret = store.encrypt(secret);
         else if (old) record.secret = old.secret;
         else throw new InputError('請輸入憑證內容。');
@@ -413,7 +425,7 @@ export async function saveEntity(store, user, kind, input, id) {
 function hostImportChanges(config, before, after) {
   const fields = { name: '名稱', env: '環境', host: '位址', port: 'SSH 埠', username: 'SSH 帳號',
     credentialId: 'SSH 登入資料', fingerprint: '主機指紋', jumps: '跳板順序',
-    sudo: 'sudo 提權', sudoCredentialId: 'sudo 密碼' };
+    sudo: 'sudo 提權', sudoCredentialId: 'sudo 密碼', suCredentialId: 'su root 密碼' };
   // 將引用 ID 轉成容易辨識的設定名稱。
   function reference(kind, id) {
     const item = find(config[kind], id);
@@ -423,10 +435,11 @@ function hostImportChanges(config, before, after) {
   function display(key, value) {
     if (key === 'jumps') return (value || []).map(id => reference('jumps', id)).join(' → ') || '直連';
     if (key === 'sudo') return value ? '啟用' : '停用';
-    if (key === 'credentialId' || key === 'sudoCredentialId') return value ? reference('credentials', value) : '無';
+    if (key.endsWith('CredentialId') || key === 'credentialId') return value ? reference('credentials', value) : '無';
     return String(value ?? '—');
   }
-  return Object.entries(fields).filter(([key]) => !before || JSON.stringify(before[key]) !== JSON.stringify(after[key]))
+  return Object.entries(fields).filter(([key]) => (key !== 'suCredentialId' || before?.suCredentialId || after[key]) &&
+      (!before || JSON.stringify(before[key]) !== JSON.stringify(after[key])))
     .map(([key, label]) => ({ label, before: before ? display(key, before[key]) : null, after: display(key, after[key]) }));
 }
 
@@ -510,13 +523,13 @@ function templateIssue(template, target, candidates, user) {
     return new InputError('命令或命令群包含未發布的模板。');
   }
   if (template.elevated && user.role !== 'admin' && !user.elevated) {
-    return new InputError('目前帳號沒有 sudo 提權權限。', 403);
+    return new InputError('目前帳號沒有提權權限。', 403);
   }
   if (candidates.some(({ host }) => template.envs.length && !template.envs.includes(host.env))) {
     return new InputError('命令尚未開放給部分目標環境。', 403);
   }
-  if (template.elevated && candidates.some(({ host }) => !host.sudo)) {
-    return new InputError('部分目標主機尚未開啟 sudo 提權。', 403);
+  if (template.elevated && candidates.some(({ host }) => !hasElevation(host))) {
+    return new InputError('部分目標主機尚未開啟提權。', 403);
   }
   if (templateMode(template) === 'service' && candidates.some(({ record }) => !['systemd', 'http'].includes(record.check))) {
     return new InputError('部分服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
