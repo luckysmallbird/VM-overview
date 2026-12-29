@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
-import { canView, deleteEntity, hasElevation, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
+import { canAccessTarget, deleteEntity, hasElevation, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
   templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
 import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh } from './execute.js';
 
@@ -232,18 +232,22 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json({ ok: true });
   });
 
-  // 依環境篩選結果，並只向有權查看的使用者提供提權輸出。
+  // 依現有授權篩選結果，並只向有權查看的使用者提供提權輸出。
   function visibleRun(run, user, config) {
     const { submittedById, results: recorded, ...summary } = run;
     const admin = user.role === 'admin';
     const mayReadElevated = admin || (user.role === 'dev' && user.elevated && submittedById === user.id);
     const results = recorded.flatMap(result => {
-      const currentHost = hostFor(config, run.target, config[run.target === 'host' ? 'hosts' : 'services']
-        .find(record => record.id === result.targetId));
-      if (!admin && (!currentHost || !canView(user, result.env) || !canView(user, currentHost.env))) return [];
+      const record = config[run.target === 'host' ? 'hosts' : 'services'].find(item => item.id === result.targetId);
+      const currentHost = hostFor(config, run.target, record);
+      if (!admin && !canAccessTarget(user, run.target, record, currentHost)) return [];
       // 服務搬遷後，避免把新主機的標籤套到紀錄中的舊主機。
-      const sameHost = currentHost && (run.target === 'host' || currentHost.name === result.hostName) &&
+      const sameHost = currentHost && (!result.hostId || currentHost.id === result.hostId) &&
+        (run.target === 'host' || currentHost.name === result.hostName) &&
         (!result.hostAddress || currentHost.host === result.hostAddress);
+      if (!admin && user.hostIds === undefined && !user.envs.includes(result.env)) return [];
+      if (!admin && user.hostIds !== undefined && run.target === 'service' &&
+          (result.hostId ? result.hostId !== currentHost.id : !sameHost || result.env !== currentHost.env)) return [];
       const status = run.status === 'failed' && result.status === 'queued' ? 'skipped' : result.status;
       const steps = result.steps.map(step => step.elevated && !mayReadElevated
         ? { name: '提權結果', status: 'restricted', checkedAt: step.checkedAt }
@@ -343,7 +347,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       id: randomUUID(), target: selected.target, submittedBy: req.account.username, submittedById: req.account.id, status: 'queued',
       createdAt: new Date().toISOString(),
       results: selected.candidates.map(({ record, host }) => ({
-        targetId: record.id, name: record.name, hostName: host.name, hostAddress: host.host,
+        targetId: record.id, name: record.name, hostId: host.id, hostName: host.name, hostAddress: host.host,
         env: host.env, status: 'queued', steps: [],
       })),
     };

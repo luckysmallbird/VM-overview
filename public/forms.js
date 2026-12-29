@@ -103,6 +103,11 @@ export function formValue(form) {
   if (members) result.members = [...members.querySelectorAll('[data-selected-id]')].map(item => item.dataset.selectedId);
   const envs = form.querySelector('[data-environments]');
   if (envs) result.envs = [...envs.querySelectorAll('input:checked')].map(item => item.value);
+  const grants = form.querySelector('[data-grants]');
+  if (grants && result.role !== 'admin' && !result.keepLegacy) {
+    result.hostIds = [...grants.querySelectorAll('[data-host-grant]:checked')].map(input => input.value);
+    result.serviceIds = [...grants.querySelectorAll('[data-service-grant]:checked')].map(input => input.value);
+  }
   return result;
 }
 
@@ -275,6 +280,7 @@ function environmentChecks(label, environments, selected = []) {
       (selected.includes(env) ? ' checked' : '') + '><span>' + html(env) + '</span></label>').join('') + '</div></fieldset>';
 }
 export const credentialKinds = { password: 'SSH 密碼', privateKey: 'SSH 私鑰', sudo: 'sudo 提權密碼', su: 'su root 密碼' };
+export const roles = { admin: '管理員', dev: '操作者', viewer: '檢視者' };
 export const names = {
   hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料', groups: '群組', suites: '命令群',
   templates: '命令模板', users: '使用者',
@@ -433,6 +439,43 @@ function templateEditor(config, item, target) {
     '<p class="full muted">發布後，符合目標、環境和提權權限的帳號可以執行。</p></div></details>';
 }
 
+// 依主機列出服務，切換舊帳號時先帶入原環境下的現有項目。
+function userGrantFields(config, item) {
+  const legacy = item.id && item.role !== 'admin' && item.hostIds === undefined;
+  const hosts = new Set(item.hostIds || []);
+  const services = new Set(item.serviceIds || []);
+  const byHost = new Map();
+  for (const service of byName(config.services)) {
+    if (!byHost.has(service.hostId)) byHost.set(service.hostId, []);
+    byHost.get(service.hostId).push(service);
+  }
+  const rows = byName(config.hosts).map(host => {
+    const selected = legacy ? item.envs.includes(host.env) : hosts.has(host.id);
+    const children = (byHost.get(host.id) || []).map(service => {
+      const granted = legacy ? selected : services.has(service.id);
+      const paused = !selected && granted;
+      return '<label class="check"><input type="checkbox" data-service-grant value="' + html(service.id) + '"' +
+        (selected && granted ? ' checked' : '') + '><span>' + html(service.name) +
+        (paused ? ' <small class="text-danger" data-paused>授權暫停，請重新勾選以授權新主機</small>' : '') + '</span></label>';
+    }).join('');
+    return '<div class="grant-host" data-env="' + html(host.env) + '" data-name="' + html(host.name) + '">' +
+      '<label class="check"><input type="checkbox" data-host-grant value="' + html(host.id) + '"' +
+      (selected ? ' checked' : '') + '>' + pickerColumns({ host, env: host.env }) +
+      '<small data-service-count></small></label><div class="grant-services">' + children + '</div></div>';
+  }).join('');
+  const previous = legacy ? '<div data-legacy-role="' + html(item.role) + '">' +
+    checkbox('keepLegacy', '保留原環境授權（' + item.envs.join('、') + '）', true) +
+    '<small>取消勾選即可逐項設定。儲存後，新增的主機與服務須另行授權。</small></div>' : '';
+  const environments = [...config.environments].sort(compareNames);
+  return '<fieldset class="field full target-picker" data-grants><legend>主機與服務權限</legend>' + previous +
+    '<div class="grant-controls" data-grant-controls><p class="muted">勾選主機會選取目前所有服務，可逐項取消。單獨勾選服務也會授權所在主機。新服務須另行授權。</p>' +
+    '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋授權目標" placeholder="搜尋主機、位址或服務">' +
+    '<select class="form-select" aria-label="篩選授權環境" data-env-filter>' + option('', '全部環境', '') +
+    options(environments.map(env => [env, env])) + '</select></div>' +
+    '<p role="status" data-grant-summary></p><div class="picker-list">' + rows +
+    '<p class="muted" data-empty hidden>找不到符合的主機或服務。</p></div></div></fieldset>';
+}
+
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
   const envs = [...config.environments].sort(compareNames).map(env => [env, env]);
@@ -465,7 +508,7 @@ export function editorFields(config, kind, item, target) {
         '<div class="field full" data-secret="privateKey">' + textarea('secret', item.id ? '新私鑰（留空保留）' : '私鑰', '', !item.id) +
         input('passphrase', '私鑰密語（選填）', '', 'password', false) + '</div>';
     case 'groups':
-      return main + targetField + (config.user.role === 'admin' ? checkbox('shared', '開放給具備成員環境權限的使用者', item.shared) : '') +
+      return main + targetField + (config.user.role === 'admin' ? checkbox('shared', '開放給已獲得所有成員權限的使用者', item.shared) : '') +
         targetPicker(config, target, 'members', '群組成員', item.members);
     case 'suites':
       return main + targetField + roster('templates', '模板執行順序',
@@ -476,11 +519,11 @@ export function editorFields(config, kind, item, target) {
       return targetField + templateEditor(config, item, target);
     case 'users':
       return input('username', '登入帳號', item.username) +
-        select('role', '角色', [['admin', 'admin'], ['dev', 'dev'], ['viewer', 'viewer']], item.role ?? 'viewer') +
+        select('role', '角色', Object.entries(roles), item.role ?? 'viewer') +
         input('password', item.id ? '新密碼（至少 6 字元，留空保留）' : '密碼（至少 6 字元）', '', 'password', !item.id, 6) +
         '<p class="full muted" data-role-help></p>' +
-        checkbox('active', '啟用帳號', item.active ?? true) + checkbox('elevated', '授權 DEV 提權', item.elevated) +
-        environmentChecks('viewer 授權環境', config.environments, item.envs);
+        checkbox('active', '啟用帳號', item.active ?? true) + checkbox('elevated', '允許執行 root 命令', item.elevated) +
+        userGrantFields(config, item);
     default:
       return '';
   }

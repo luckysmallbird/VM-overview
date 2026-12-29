@@ -3,12 +3,17 @@ import { InputError, hashPassword, hasValidPasswordLength, minPasswordLength, ma
 
 export const entities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites', 'users'];
 const removableEntities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites'];
-const entityLabels = { hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料',
+const entityLabels = { hosts: '主機', services: '服務', jumps: '跳板', credentials: '登入資料', users: '使用者',
   groups: '群組', templates: '命令模板', suites: '命令群' };
 // 依 ID 找出對應的資料。
 const find = (items, id) => items.find(item => item.id === id);
-// 判斷帳號能否查看指定環境。
-export const canView = (user, env) => user.role === 'admin' || user.envs.includes(env);
+// 舊帳號沿用環境授權，逐項授權的服務必須同時符合所在主機權限。
+export function canAccessTarget(user, target, record, host) {
+  if (!record || !host) return false;
+  if (user.role === 'admin') return true;
+  if (user.hostIds === undefined) return user.envs?.includes(host.env) === true;
+  return user.hostIds.includes(host.id) && (target === 'host' || user.serviceIds.includes(record.id));
+}
 // 找出目標主機，服務目標則透過主機 ID 查找。
 export const hostFor = (config, target, record) =>
   target === 'host' ? record : find(config.hosts, record?.hostId);
@@ -31,6 +36,10 @@ function entityReferences(config, kind, id) {
   if (kind === 'hosts' || kind === 'services') {
     const target = kind === 'hosts' ? 'host' : 'service';
     add('groups', config.groups.filter(group => group.target === target && group.members.includes(id)));
+    // 防止刪除後重新匯入相同 ID 時，舊授權指向另一台主機。
+    const key = target === 'host' ? 'hostIds' : 'serviceIds';
+    references.push(...config.users.filter(user => user[key]?.includes(id))
+      .map(user => ({ target: 'users', id: user.id, name: user.username })));
   }
   if (kind === 'jumps') add('hosts', config.hosts.filter(host => (host.jumps || []).includes(id)));
   if (kind === 'templates') add('suites', config.suites.filter(suite => suite.templates.includes(id)));
@@ -41,19 +50,21 @@ function entityReferences(config, kind, id) {
 export function visibleConfiguration(config, user) {
   const { hosts, services, templates, suites, groups } = config;
   const admin = user.role === 'admin';
+  const allowedHosts = hosts.filter(host => canAccessTarget(user, 'host', host, host));
+  const environments = new Set(user.hostIds === undefined ? user.envs : allowedHosts.map(host => host.env));
   const visible = {
-    environments: admin ? config.environments : config.environments.filter(env => canView(user, env)),
-    hosts: hosts.filter(host => canView(user, host.env)).map(host => ({
+    environments: admin ? config.environments : config.environments.filter(env => environments.has(env)),
+    hosts: allowedHosts.map(host => ({
       ...(admin ? host : { id: host.id, name: host.name, host: host.host, env: host.env }),
       rootEnabled: hasElevation(host),
     })),
     services: services.filter(service => {
       const host = hostFor(config, 'service', service);
-      return host && canView(user, host.env);
+      return canAccessTarget(user, 'service', service, host);
     }).map(service => admin ? service : { id: service.id, name: service.name, hostId: service.hostId }),
   };
   visible.templates = templates.filter(template =>
-    admin || (template.published && (!template.envs.length || template.envs.some(env => canView(user, env)))))
+    admin || (template.published && (!template.envs.length || template.envs.some(env => environments.has(env)))))
     .map(template => admin ? (template.http?.payload ? { ...template, http: {
       method: template.http.method, url: template.http.url, protected: true,
     } } : template) : {
@@ -61,19 +72,19 @@ export function visibleConfiguration(config, user) {
     });
   const authorizedTemplates = new Set(visible.templates.map(item => item.id));
   visible.suites = suites.filter(suite => admin || suite.templates.every(id => authorizedTemplates.has(id)));
-  visible.groups = groups.filter(group => admin || (
-    (group.owner === user.id || group.shared) && group.members.every(id => {
-      const host = hostFor(config, group.target, find(group.target === 'host' ? hosts : services, id));
-      return host && canView(user, host.env);
-    })
-  ));
+  const allowedIds = {
+    host: new Set(visible.hosts.map(host => host.id)),
+    service: new Set(visible.services.map(service => service.id)),
+  };
+  visible.groups = groups.filter(group => admin || ((group.owner === user.id || group.shared) &&
+    group.members.every(id => allowedIds[group.target].has(id))));
 
   if (admin) {
     visible.jumps = config.jumps;
     visible.credentials = config.credentials.map(({ id, name, kind, createdAt }) =>
       ({ id, name, kind, createdAt, references: credentialReferences(config, id) }));
-    visible.users = config.users.map(({ id, username, role, envs, active, elevated }) =>
-      ({ id, username, role, envs, active, elevated }));
+    visible.users = config.users.map(({ id, username, role, envs, active, elevated, hostIds, serviceIds }) =>
+      ({ id, username, role, envs, active, elevated, hostIds, serviceIds }));
     visible.references = Object.fromEntries(removableEntities.filter(kind => kind !== 'credentials').map(kind => [kind,
       Object.fromEntries(config[kind].map(item => [item.id, entityReferences(config, kind, item.id)]))]));
   }
@@ -108,12 +119,34 @@ function literal(value, label, limit, required = false) {
 }
 
 // 驗證 ID 清單的長度、重複項目與參照是否有效。
-function ids(value, allowed, label, min = 0) {
-  if (!Array.isArray(value) || value.length < min || value.length > 100
+function ids(value, allowed, label, min = 0, max = 100) {
+  if (!Array.isArray(value) || value.length < min || value.length > max
       || new Set(value).size !== value.length || value.some(id => !allowed.includes(id))) {
     throw new InputError(label + '包含無效或重複的項目。');
   }
   return value;
+}
+
+// 僅允許既有帳號保留原授權，新增帳號和角色變更都須明確指定目標。
+function userPermissions(config, input, old, record) {
+  if (record.role === 'admin') return { envs: [] };
+  if (input.keepLegacy === true) {
+    if (!old || old.role !== record.role || old.hostIds !== undefined) {
+      throw new InputError('請重新選擇授權主機與服務。');
+    }
+    return { envs: old.envs };
+  }
+  const hostIds = ids(input.hostIds, config.hosts.map(host => host.id), '授權主機', 0, config.hosts.length);
+  const serviceIds = ids(input.serviceIds, config.services.map(service => service.id), '授權服務', 0, config.services.length);
+  if (record.active && !hostIds.length) throw new InputError('請至少勾選一台主機，再啟用帳號。');
+  const selectedHosts = new Set(hostIds);
+  const selectedServices = new Set(serviceIds);
+  for (const service of config.services) {
+    if (selectedServices.has(service.id) && !selectedHosts.has(service.hostId)) {
+      throw new InputError('請一併授權「' + service.name + '」所在的主機，或取消該服務。');
+    }
+  }
+  return { envs: [], hostIds, serviceIds };
 }
 
 // 舊版主機模板使用 SSH，舊版服務模板使用內建檢查。
@@ -319,10 +352,17 @@ export async function saveEntity(store, user, kind, input, id) {
 
   return store.transaction(async () => {
     const config = await store.configuration();
+    const account = find(config.users, user.id);
+    if (!account?.active || (account.role !== 'admin' && (kind !== 'groups' || account.role !== 'dev'))) {
+      throw new InputError('權限不足。', 403);
+    }
     const rows = config[kind];
     const old = find(rows, id);
     if (id && !old) throw new InputError('找不到資料。', 404);
-    if (user.role !== 'admin' && old && old.owner !== user.id) throw new InputError('權限不足。', 403);
+    if (account.role !== 'admin' && old && (old.owner !== account.id ||
+        !visibleConfiguration(config, account).groups.some(group => group.id === id))) {
+      throw new InputError('權限不足。', 403);
+    }
     const record = { id: id || randomUUID() };
     if (kind !== 'users') record.name = string(input.name, '名稱', 100);
 
@@ -370,9 +410,9 @@ export async function saveEntity(store, user, kind, input, id) {
       case 'groups': {
         record.target = choice(input.target, ['host', 'service'], '目標類型');
         record.owner = old?.owner || user.id;
-        record.shared = user.role === 'admin' && input.shared === true;
+        record.shared = account.role === 'admin' && input.shared === true;
         const available = config[record.target === 'host' ? 'hosts' : 'services']
-          .filter(item => canView(user, hostFor(config, record.target, item).env));
+          .filter(item => canAccessTarget(account, record.target, item, hostFor(config, record.target, item)));
         record.members = ids(input.members, available.map(member => member.id), '群組成員', 1);
         break;
       }
@@ -395,11 +435,7 @@ export async function saveEntity(store, user, kind, input, id) {
         if (rows.some(item => item.id !== id && item.username === record.username)) throw new InputError('帳號名稱已使用。');
         record.role = choice(input.role, ['admin', 'dev', 'viewer'], '角色');
         record.active = input.active !== false;
-        record.envs = record.role === 'dev' ? ['DEV'] : record.role === 'admin' ? [] :
-          ids(input.envs || [], config.environments, '授權環境');
-        if (record.role === 'viewer' && record.active && !record.envs.length) {
-          throw new InputError('請先為檢視者選擇至少一個授權環境。');
-        }
+        Object.assign(record, userPermissions(config, input, old, record));
         record.elevated = record.role === 'dev' && input.elevated === true;
         if (old?.active && old.role === 'admin' && (!record.active || record.role !== 'admin') &&
             !rows.some(item => item.id !== id && item.role === 'admin' && item.active)) {
@@ -515,7 +551,7 @@ function runTargets(config, user, input) {
   const candidates = requested.map(id => {
     const record = find(allowedRecords, id);
     const host = hostFor(config, target, record);
-    if (!record || !host || !canView(user, host.env)) throw new InputError('批次包含未授權的目標，未派送任何檢查。', 403);
+    if (!canAccessTarget(user, target, record, host)) throw new InputError('批次包含未授權的目標，未派送任何檢查。', 403);
     return { record, host };
   });
   return { target, candidates };

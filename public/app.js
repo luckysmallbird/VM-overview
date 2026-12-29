@@ -1,4 +1,4 @@
-import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName, byName, compareNames,
+import { html, button, select, option, options, names, roles, credentialKinds, sshOptions, sshCredentialName, byName, compareNames,
   editorFields, formValue, configureRoster, hostOption, targetPicker, configureTargetPicker } from './forms.js';
 import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js';
 
@@ -164,7 +164,7 @@ function layout(page, section) {
     '<a href="' + url + '"' + (current === key ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
   root.innerHTML = '<div class="layout"><aside class="sidebar">' + brand() +
     '<nav class="navlinks" aria-label="主選單">' + links + '</nav><div class="account"><strong>' + html(config.user.username) +
-    '</strong><small>' + html(config.user.role) + '</small><button class="btn btn-outline-secondary" id="logout" type="button">登出</button>' +
+    '</strong><small>' + html(roles[config.user.role]) + '</small><button class="btn btn-outline-secondary" id="logout" type="button">登出</button>' +
     '</div></aside><main id="content" class="content"></main></div>';
   root.querySelector('#logout').addEventListener('click', async () => {
     try {
@@ -797,20 +797,92 @@ function configureServiceEditor(form) {
 // 依角色說明權限，並顯示該角色需要的欄位。
 function configureUserEditor(form) {
   const role = form.elements.role;
-  const environments = form.querySelector('[data-environments]');
+  const grants = form.querySelector('[data-grants]');
+  const controls = grants.querySelector('[data-grant-controls]');
+  const legacy = grants.querySelector('[data-legacy-role]');
+  const keepLegacy = form.elements.keepLegacy;
   const elevated = form.elements.elevated.closest('label');
   const help = form.querySelector('[data-role-help]');
+  const search = grants.querySelector('input[type=search]');
+  const environment = grants.querySelector('[data-env-filter]');
+  const summary = grants.querySelector('[data-grant-summary]');
+  const rows = [...grants.querySelectorAll('.grant-host')];
+
+  // 篩選只影響顯示，隱藏的主機及服務仍保留勾選狀態。
+  function filter() {
+    const query = search.value.trim().toLocaleLowerCase();
+    for (const row of rows) {
+      row.hidden = (environment.value && environment.value !== row.dataset.env) ||
+        !row.textContent.toLocaleLowerCase().includes(query);
+    }
+    grants.querySelector('[data-empty]').hidden = rows.some(row => !row.hidden);
+  }
+
+  // 顯示所有已選項目，包含被搜尋條件隱藏的項目。
+  function count(message = '') {
+    let hosts = 0;
+    let services = 0;
+    for (const row of rows) {
+      const total = row.querySelectorAll('[data-service-grant]').length;
+      const selected = row.querySelectorAll('[data-service-grant]:checked').length;
+      row.querySelector('[data-service-count]').textContent = '已選 ' + selected + '／' + total + ' 項服務';
+      if (row.querySelector('[data-host-grant]').checked) hosts += 1;
+      services += selected;
+    }
+    summary.textContent = '已授權 ' + hosts + ' 台主機、' + services + ' 項服務' + (message ? ' · ' + message : '');
+  }
+
+  // 只在直接勾選主機時全選服務，單選服務只連動其所在主機。
+  function toggle(event) {
+    const input = event.target;
+    const row = input.closest('.grant-host');
+    if (!row) return;
+    const host = row.querySelector('[data-host-grant]');
+    const services = [...row.querySelectorAll('[data-service-grant]')];
+    let message = '';
+    if (input === host) {
+      const selected = services.filter(service => service.checked);
+      if (!host.checked && selected.length) {
+        const names = selected.map(service => service.closest('label').textContent.trim());
+        if (!window.confirm('取消「' + row.dataset.name + '」的主機權限，將一併取消以下服務。\n' + names.join('\n'))) {
+          host.checked = true;
+          return;
+        }
+      }
+      services.forEach(service => { service.checked = host.checked; });
+    } else if (input.checked && !host.checked) {
+      host.checked = true;
+      message = '已一併授權主機 ' + row.dataset.name;
+    }
+    for (const service of services) {
+      const paused = service.closest('label').querySelector('[data-paused]');
+      if (paused) paused.hidden = service.checked;
+    }
+    count(message);
+  }
+
   // 更新角色的權限說明與專用設定。
   function update() {
-    environments.hidden = role.value !== 'viewer';
+    grants.hidden = role.value === 'admin';
+    if (legacy) {
+      legacy.hidden = legacy.dataset.legacyRole !== role.value;
+      if (legacy.hidden) keepLegacy.checked = false;
+    }
+    controls.hidden = keepLegacy?.checked === true;
     elevated.hidden = role.value !== 'dev';
     help.textContent = {
       admin: '管理員可查看和操作所有環境，也能管理帳號與設定。',
-      dev: 'DEV 操作者可查看 DEV、執行已開放的查詢。需要以 root 身分執行命令時，請另外授權提權。',
-      viewer: '檢視者可以查看選定環境。請至少選擇一個環境，再啟用帳號。',
+      dev: '操作者可在授權目標執行已發布的命令。主機權限也允許執行該主機適用的命令，root 須另外授權。',
+      viewer: '檢視者只能查看已授權的主機、服務及執行結果。',
     }[role.value] || '';
   }
+  search.addEventListener('input', filter);
+  environment.addEventListener('change', filter);
+  controls.addEventListener('change', toggle);
+  keepLegacy?.addEventListener('change', update);
   role.addEventListener('change', update);
+  filter();
+  count();
   update();
 }
 
@@ -957,7 +1029,10 @@ function managementList(main, section) {
     let detail = targeted ? targets[item.target] : item.role || item.env || item.host;
     if (section === 'templates') detail += ' · ' + templateModes[item.mode || (item.target === 'service' ? 'service' : 'ssh')] +
       (item.published ? ' · 已發布' : ' · 草稿');
-    if (section === 'users') detail += item.active ? ' · 已啟用' : ' · 已停用';
+    if (section === 'users') {
+      detail = roles[item.role] + (item.active ? ' · 已啟用' : ' · 已停用');
+      if (item.role !== 'admin') detail += item.hostIds ? ' · 逐項授權' : ' · 環境授權（' + item.envs.join('、') + '）';
+    }
     const remove = section === 'users' ? '' : deleteControl(section, item);
     const label = section === 'hosts' ? hostLabel(item) : html(item.name || item.username);
     const controls = actionRow(action(path('manage', section, item.id), '編輯') + remove);

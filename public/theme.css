@@ -223,6 +223,23 @@ pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8p
 }
 .target-picker [data-picked] button:hover { background: var(--accent-soft); }
 .target-picker p { margin: 0; padding: 8px 12px; }
+.grant-controls { display: grid; gap: 10px; min-width: 0; }
+.grant-controls .picker-list { max-height: 26rem; }
+.grant-host { padding: 12px; overflow-wrap: anywhere; }
+.grant-host + .grant-host { border-top: 1px solid var(--bs-border-color); }
+.grant-host .check { cursor: pointer; }
+.grant-host input { flex-shrink: 0; }
+.grant-host > .check { font-weight: 600; }
+.grant-host > .check small { font-weight: 400; }
+.grant-services {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 6px 14px;
+  padding-inline-start: 1.6rem;
+}
+.grant-services:not(:empty) { padding-block-start: 10px; }
+.grant-host:has([data-host-grant]:checked) { background: var(--surface-soft); }
+[data-grant-summary] { background: var(--accent-soft); border-radius: 8px; color: var(--accent-ink); }
 .code-input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .92rem; line-height: 1.6; resize: vertical; }
 .output-fields { display: grid; gap: 12px; }
 .template-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 18px; align-items: start; }
@@ -232,6 +249,8 @@ pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8p
 .output-value { white-space: pre-wrap; overflow-wrap: anywhere; }
 .text-danger { color: #793a35; }
 @container (max-width: 34rem) {
+  .grant-host > .check { flex-wrap: wrap; }
+  .grant-host > .check small { width: 100%; padding-inline-start: 1.6rem; }
   .target-picker .picker-columns { grid-template-columns: minmax(0, 1fr) auto; }
   .picker-columns > :not(:last-child) { grid-column: 1; }
   .picker-columns > :last-child { grid-column: 2; grid-row: 1; }
