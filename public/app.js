@@ -1178,7 +1178,10 @@ function management(main, kind, id, type) {
   }
   if (isCommand) {
     const tabs = commandSections.map(key => managementLink(key, names[key], section)).join('');
-    main.innerHTML = pageTitle('命令設定', '') +
+    main.innerHTML = pageTitle('命令設定',
+      '在這裡建立、測試及發布命令模板，並編排命令群。正式執行時，請前往「主機」或「服務」頁面，先選擇單一目標或已存群組，再選擇命令模板或命令群。') +
+      actionRow(action(path('hosts'), '主機 · 查詢主機或主機群') +
+        action(path('services'), '服務 · 檢查服務或服務群')) +
       '<nav class="secondary-nav management-sections" aria-label="命令設定">' + tabs + '</nav>';
     return managementList(main, section);
   }
