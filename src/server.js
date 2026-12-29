@@ -4,9 +4,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
-import { canView, deleteEntity, hostFor, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
-  visibleConfiguration } from './config.js';
-import { ExecutionError, execute, parseOutput, testSsh } from './execute.js';
+import { canView, deleteEntity, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
+  templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
+import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh } from './execute.js';
 
 const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
 const sessionDuration = 8 * 60 * 60 * 1000;
@@ -31,6 +31,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   const pending = new Map();
   const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: process.env.COOKIE_SECURE === 'true' };
   let queue = Promise.resolve();
+  let activeTests = 0;
 
   app.disable('x-powered-by');
   app.set('query parser', false);
@@ -129,6 +130,45 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     } catch (error) {
       throw new InputError(error.code === 'parse' ? error.message : '無法解析範例輸出。');
     }
+  });
+
+  // 取得管理員編輯時需要的完整模板，HTTP 內容只在此處解密。
+  app.get('/api/templates/:id', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const template = (await store.read('templates')).find(item => item.id === req.params.id);
+    if (!template) throw new InputError('找不到命令模板。', 404);
+    res.json(template.http ? { ...template, http: httpSettings(store, template) } : template);
+  });
+
+  // 用貼上的文字和模擬狀態碼預覽多欄位解析及成功判定。
+  app.post('/api/templates/preview', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const { mode, stdout = '', stderr = '', exitCode = 0, httpStatus = 200 } = req.body || {};
+    if (!['ssh', 'http'].includes(mode) || typeof stdout !== 'string' || typeof stderr !== 'string' ||
+        Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 64 * 1024 ||
+        (mode === 'ssh' && (!Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255)) ||
+        (mode === 'http' && (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 599))) {
+      throw new InputError('請提供有效的範例文字與狀態碼，輸出合計最多 64 KiB。');
+    }
+    const settings = templateOutputSettings(req.body, mode);
+    const output = mode === 'http' ? { stdout, httpStatus } : { stdout, stderr, exitCode };
+    res.json(await evaluateOutput(output, settings, mode));
+  });
+
+  // 管理員可手動對單一目標測試尚未儲存或發布的模板。
+  app.post('/api/templates/test', async (req, res) => {
+    if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
+    const config = await store.configuration();
+    const template = templateSettings(config, req.body?.template);
+    const record = config[template.target === 'host' ? 'hosts' : 'services'].find(item => item.id === req.body?.id);
+    const host = record && hostFor(config, template.target, record);
+    if (!host) throw new InputError('請選擇有效的測試目標。');
+    if (template.envs.length && !template.envs.includes(host.env)) throw new InputError('測試目標不在模板開放的環境。');
+    if (template.elevated && !host.sudo) throw new InputError('測試主機尚未啟用 sudo 提權。');
+    if (activeTests >= batchLimit) throw new InputError('模板測試正在執行，請稍後再試。', 429);
+    activeTests += 1;
+    try { res.json(await executor(store, config, { record, host }, template)); }
+    finally { activeTests -= 1; }
   });
 
   // 新增環境，並檢查名稱格式與重複項目。

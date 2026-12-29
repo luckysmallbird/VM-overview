@@ -1,6 +1,7 @@
 import { Client } from 'ssh2';
 import { createHash, randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
+import { httpSettings, templateMode } from './config.js';
 
 const outputLimit = 64 * 1024;
 
@@ -254,14 +255,146 @@ export async function parseOutput(source, parser, selector) {
   }
 }
 
+// 先篩選文字與行數，再套用指定的欄位解析方式。
+async function extractField(output, field) {
+  const raw = output[field.source];
+  if (raw === undefined) throw new ExecutionError('parse', '此輸出來源沒有資料。');
+  let source = String(raw);
+  if (field.filter || field.line) {
+    let lines = source.replace(/(?:\r?\n)+$/, '').split(/\r?\n/);
+    if (field.filter) lines = lines.filter(line => line.includes(field.filter));
+    if (!lines.length) throw new ExecutionError('parse', '找不到符合關鍵字的行。');
+    if (field.line) {
+      const index = field.line > 0 ? field.line - 1 : lines.length + field.line;
+      if (index < 0 || index >= lines.length) throw new ExecutionError('parse', '指定行數超出範圍。');
+      lines = [lines[index]];
+    }
+    source = lines.join('\n');
+  }
+  if (field.parser === 'split') {
+    const separator = { whitespace: /\s+/, comma: ',', tab: '\t', custom: field.delimiter }[field.separator];
+    const parts = field.separator === 'whitespace' ? source.trim().split(separator) : source.split(separator);
+    if (field.column > parts.length) throw new ExecutionError('parse', '指定欄位位置超出範圍。');
+    return parts[field.column - 1].trim();
+  }
+  return parseOutput(source, field.parser, field.selector);
+}
+
+// 解析各個顯示欄位，保留個別失敗原因並套用成功判定。
+export async function evaluateOutput(output, { fields = [], condition = { type: 'default' } }, mode) {
+  const values = [];
+  for (const field of fields) {
+    try { values.push({ name: field.name, value: await extractField(output, field) }); }
+    catch (error) { values.push({ name: field.name, error: error instanceof ExecutionError ? error.message : '無法解析欄位。' }); }
+  }
+  const defaultSuccess = mode === 'http' ? output.httpStatus >= 200 && output.httpStatus < 300 : output.exitCode === 0;
+  let passed = defaultSuccess;
+  if (condition.type === 'exitCode') passed = output.exitCode === condition.expected;
+  if (condition.type === 'httpStatus') passed = output.httpStatus === condition.expected;
+  if (condition.type === 'contains') passed = defaultSuccess && String(output.stdout ?? '').includes(condition.expected);
+  if (['fieldEquals', 'fieldContains'].includes(condition.type)) {
+    const field = values.find(value => value.name === condition.field);
+    const value = field && !field.error ? (typeof field.value === 'object' ? JSON.stringify(field.value) : String(field.value)) : undefined;
+    passed = defaultSuccess && value !== undefined && (condition.type === 'fieldEquals' ? value === condition.expected : value.includes(condition.expected));
+  }
+  const result = { fields: values, ...(values.length ? {} : { value: String(output.stdout ?? '').trim() }) };
+  if ((defaultSuccess || passed) && values.some(field => field.error)) {
+    return { ...result, status: 'parse', message: '部分輸出欄位無法解析，請查看欄位說明。' };
+  }
+  if (!passed) {
+    const status = mode === 'ssh' && condition.type === 'default' ? 'command' : 'unhealthy';
+    return { ...result, status, message: condition.type === 'default' ? (mode === 'http' ? 'HTTP 回應狀態異常。' : '命令回傳錯誤。') : '回傳結果未符合成功判定。' };
+  }
+  return { ...result, status: 'success' };
+}
+
+// 取得主機及服務的模板變數，服務欄位僅在服務目標提供。
+function targetVariables(candidate, target) {
+  const { host, record } = candidate;
+  return { 'host.address': host.host, 'host.name': host.name, 'host.env': host.env,
+    ...(target === 'service' ? { 'service.name': record.name, 'service.address': record.address } : {}) };
+}
+
+// 將目標資料以安全的 shell 參數傳入腳本，支援 sh、bash 和登入預設 shell。
+function shellCommand(candidate, template) {
+  const variables = targetVariables(candidate, template.target);
+  const names = { 'host.address': 'VM_HOST', 'host.name': 'VM_HOST_NAME', 'host.env': 'VM_ENV',
+    'service.name': 'VM_SERVICE_NAME', 'service.address': 'VM_SERVICE_ADDRESS' };
+  const exports = Object.entries(variables).map(([key, value]) => 'export ' + names[key] + '=' + shellQuote(String(value ?? ''))).join('\n');
+  const script = exports + '\n' + template.command;
+  return template.shell === 'login' ? script : (template.shell === 'bash' ? 'bash' : 'sh') + ' -c ' + shellQuote(script);
+}
+
+// 代入 HTTP 模板變數，缺少的目標資料會回報設定錯誤。
+function substitute(value, variables) {
+  return value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => {
+    if (!Object.hasOwn(variables, key)) throw new ExecutionError('configuration', '無法取得模板變數 ' + key + '。');
+    return String(variables[key]);
+  });
+}
+
+// 直接從網站伺服器發送 HTTP 請求，限制輸出大小並保留回應狀態碼。
+async function runHttp(store, candidate, template, signal) {
+  let url, headers, body;
+  const variables = targetVariables(candidate, template.target);
+  let settings;
+  try { settings = httpSettings(store, template); }
+  catch (error) { throw new ExecutionError('configuration', error.message); }
+  try {
+    const address = variables['host.address'];
+    const urlVariables = { ...variables, 'host.address': address.includes(':') && !address.startsWith('[') ? '[' + address + ']' : address };
+    url = new URL(substitute(settings.url, urlVariables));
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error();
+    headers = new Headers();
+    for (const line of settings.headers.split(/\r?\n/).filter(Boolean)) {
+      const colon = line.indexOf(':');
+      headers.append(line.slice(0, colon), substitute(line.slice(colon + 1).trim(), variables));
+    }
+    body = settings.body ? substitute(settings.body, variables) : undefined;
+  } catch (error) {
+    if (error instanceof ExecutionError) throw error;
+    throw new ExecutionError('configuration', 'HTTP 網址或 Header 格式不正確。');
+  }
+  let response;
+  let text = '';
+  try {
+    response = await fetch(url, { method: settings.method, headers, body, signal, redirect: 'manual' });
+    let size = 0;
+    const decoder = new TextDecoder();
+    if (response.body) {
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > outputLimit) throw new ExecutionError('output-limit', 'HTTP 回應超過 64 KiB。');
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+    }
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    if (error instanceof ExecutionError) throw error;
+    throw new ExecutionError('connection', 'HTTP 請求無法完成，請確認網址及網路連線。');
+  }
+  const secrets = [...headers].filter(([name]) => /authorization|cookie|token|api[-_]?key|secret/i.test(name))
+    .flatMap(([, value]) => [value, value.replace(/^(Bearer|Basic)\s+/i, '')]);
+  return { stdout: redact(text, secrets), httpStatus: response.status };
+}
+
 // 執行單一主機命令或服務檢查，回傳整理後的狀態與結果。
 export async function execute(store, config, candidate, template) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', '執行逾時。')), template.timeout * 1000);
   const { record, host } = candidate;
+  const mode = templateMode(template);
   let output = {};
   try {
-    if (template.target === 'service' && record.check === 'http') {
+    if (mode === 'service' && !['systemd', 'http'].includes(record.check)) {
+      throw new ExecutionError('configuration', '此服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
+    }
+    if (mode === 'http') {
+      output = await runHttp(store, candidate, template, controller.signal);
+      return { ...output, ...await evaluateOutput(output, template, mode) };
+    }
+    if (mode === 'service' && record.check === 'http') {
       let response;
       try {
         response = await fetch(record.address, { signal: controller.signal, redirect: 'manual' });
@@ -270,24 +403,29 @@ export async function execute(store, config, candidate, template) {
         if (controller.signal.aborted) throw controller.signal.reason;
         throw new ExecutionError('connection', 'HTTP 端點無法連線。');
       }
-      return { status: response.ok ? 'success' : 'unhealthy', value: 'HTTP ' + response.status };
+      return { status: response.ok ? 'success' : 'unhealthy', value: 'HTTP ' + response.status, httpStatus: response.status };
     }
 
-    const command = template.target === 'service'
-      ? 'systemctl is-active -- ' + shellQuote(record.address)
-      : template.command;
+    const command = mode === 'service' ? 'systemctl is-active -- ' + shellQuote(record.address)
+      : template.mode ? shellCommand(candidate, template) : template.command;
     output = await runSsh(store, config, host, command, template.elevated, controller.signal);
-    if (template.target === 'service') {
+    if (mode === 'service') {
       const value = output.stdout.trim();
       const known = ['inactive', 'failed', 'activating', 'deactivating', 'reloading', 'unknown'].includes(value);
       if (known) return { ...output, status: 'unhealthy', value };
     }
 
+    if (template.mode === 'ssh') {
+      if (template.elevated && output.exitCode !== 0 && /sudo:|incorrect password/i.test(output.stderr)) {
+        throw new ExecutionError('privilege', '提權執行失敗。');
+      }
+      return { ...output, ...await evaluateOutput(output, template, mode) };
+    }
     if (output.exitCode !== 0) {
       const sudoError = template.elevated && /sudo:|incorrect password/i.test(output.stderr);
       throw new ExecutionError(sudoError ? 'privilege' : 'command', sudoError ? '提權執行失敗。' : '命令回傳錯誤。');
     }
-    const value = await parseOutput(output.stdout, template.target === 'service' ? 'text' : template.parser, template.selector);
+    const value = await parseOutput(output.stdout, mode === 'service' ? 'text' : template.parser, template.selector);
     return { ...output, status: 'success', value };
   } catch (error) {
     return { ...output, status: error instanceof ExecutionError ? error.code : 'error',

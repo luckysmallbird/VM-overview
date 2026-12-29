@@ -52,7 +52,9 @@ export function visibleConfiguration(config, user) {
   };
   visible.templates = templates.filter(template =>
     admin || (template.published && (!template.envs.length || template.envs.some(env => canView(user, env)))))
-    .map(template => admin ? template : {
+    .map(template => admin ? (template.http?.payload ? { ...template, http: {
+      method: template.http.method, url: template.http.url, protected: true,
+    } } : template) : {
       id: template.id, name: template.name, target: template.target, elevated: template.elevated,
     });
   const authorizedTemplates = new Set(visible.templates.map(item => item.id));
@@ -91,9 +93,16 @@ function choice(value, options, label) {
 
 // 將輸入轉成整數並檢查範圍。
 function number(value, low, high, label) {
-  const parsed = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  const parsed = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
   if (!Number.isInteger(parsed) || parsed < low || parsed > high) throw new InputError(label + '超出範圍。');
   return parsed;
+}
+
+// 保留原始文字中的空白，適用於腳本、分隔符號及比對內容。
+function literal(value, label, limit, required = false) {
+  const text = typeof value === 'string' ? value : '';
+  if ((required && !text) || text.length > limit) throw new InputError(label + '格式不正確。');
+  return text;
 }
 
 // 驗證 ID 清單的長度、重複項目與參照是否有效。
@@ -103,6 +112,121 @@ function ids(value, allowed, label, min = 0) {
     throw new InputError(label + '包含無效或重複的項目。');
   }
   return value;
+}
+
+// 舊版主機模板使用 SSH，舊版服務模板使用內建檢查。
+export function templateMode(template) {
+  return template.mode || (template.target === 'service' ? 'service' : 'ssh');
+}
+
+// 解密 HTTP 請求的內容，供實際執行與管理員編輯使用。
+export function httpSettings(store, template) {
+  const { method, url, payload, headers = '', body = '' } = template.http;
+  if (!payload) return { method, url, headers, body };
+  try {
+    return { method, url, ...JSON.parse(store.decrypt(payload)) };
+  } catch {
+    throw new InputError('無法解密 HTTP 請求內容，請確認 CREDENTIAL_KEY。');
+  }
+}
+
+// 驗證每個輸出欄位的來源、篩選、行數和解析規則。
+export function templateOutputSettings(input, mode) {
+  const sources = mode === 'http' ? ['stdout', 'httpStatus'] : ['stdout', 'stderr', 'exitCode'];
+  const rows = input.fields ?? [];
+  if (!Array.isArray(rows) || rows.length > 16) throw new InputError('最多可設定 16 個輸出欄位。');
+  const fields = rows.map(field => {
+    if (!field || typeof field !== 'object' || Array.isArray(field)) throw new InputError('輸出欄位格式不正確。');
+    const name = string(field.name, '輸出欄位名稱', 100);
+    const source = choice(field.source ?? 'stdout', sources, '「' + name + '」的輸出來源');
+    const parser = choice(field.parser ?? 'text', ['text', 'split', 'json', 'regex', 'key'], '解析方式');
+    const result = { name, source, parser, filter: literal(field.filter, '關鍵字', 250),
+      line: number(field.line ?? 0, -10000, 10000, '行數') };
+    if (parser === 'split') {
+      result.separator = choice(field.separator ?? 'whitespace', ['whitespace', 'comma', 'tab', 'custom'], '分隔方式');
+      result.delimiter = result.separator === 'custom' ? literal(field.delimiter, '自訂分隔符號', 50, true) : '';
+      result.column = number(field.column ?? 1, 1, 10000, '欄位位置');
+    }
+    if (['json', 'regex', 'key'].includes(parser)) {
+      result.selector = literal(field.selector, '取值設定', 250, parser !== 'json');
+      if (parser === 'regex') {
+        try { new RegExp(result.selector, 'm'); } catch { throw new InputError('「' + name + '」的正規表示式格式有誤。'); }
+      }
+    }
+    return result;
+  });
+  if (new Set(fields.map(field => field.name)).size !== fields.length) throw new InputError('輸出欄位名稱不可重複。');
+
+  const definition = input.condition ?? {};
+  if (typeof definition !== 'object' || Array.isArray(definition)) throw new InputError('成功判定格式不正確。');
+  const types = ['default', 'contains', 'fieldEquals', 'fieldContains', mode === 'http' ? 'httpStatus' : 'exitCode'];
+  const type = choice(definition.type ?? 'default', types, '成功判定方式');
+  const condition = { type };
+  if (type === 'exitCode') condition.expected = number(definition.expected, 0, 255, '退出碼');
+  if (type === 'httpStatus') condition.expected = number(definition.expected, 100, 599, 'HTTP 狀態碼');
+  if (['contains', 'fieldEquals', 'fieldContains'].includes(type)) condition.expected = literal(definition.expected, '預期內容', 1000, type !== 'fieldEquals');
+  if (['fieldEquals', 'fieldContains'].includes(type)) condition.field = choice(definition.field, fields.map(field => field.name), '判定欄位');
+  return { fields, condition };
+}
+
+// 驗證模板的執行設定，既有模板仍可使用原本的資料格式。
+export function templateSettings(config, input, old) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InputError('請提供有效的模板設定。');
+  const target = choice(input.target, ['host', 'service'], '目標類型');
+  if (old && old.target !== target) throw new InputError('請新增一筆模板以使用不同目標類型。');
+  const mode = choice(input.mode ?? templateMode({ target }), target === 'service' ? ['ssh', 'http', 'service'] : ['ssh', 'http'], '執行方式');
+  const settings = { target, version: (old?.version || 0) + 1, published: input.published === true,
+    elevated: mode === 'ssh' && input.elevated === true, envs: ids(input.envs || [], config.environments, '開放環境'),
+    timeout: number(input.timeout ?? 15, 1, 120, '逾時秒數') };
+  // 相容既有 API 的單一解析欄位及內建服務檢查。
+  if (input.mode === undefined && input.fields === undefined) {
+    if (target === 'host') {
+      settings.command = string(input.command, '命令', 4096);
+      settings.parser = choice(input.parser || 'text', ['text', 'json', 'regex', 'key'], '解析方式');
+      settings.selector = string(input.selector, '取值設定', 250, ['regex', 'key'].includes(settings.parser));
+      if (settings.parser === 'regex') {
+        try { new RegExp(settings.selector, 'm'); } catch { throw new InputError('正規表示式格式有誤。'); }
+      }
+    }
+    return settings;
+  }
+  settings.mode = mode;
+  if (mode === 'service') return settings;
+  if (mode === 'ssh') {
+    settings.command = literal(input.command, 'Shell Script', 16384, true).replace(/\r\n/g, '\n');
+    if (!settings.command.trim()) throw new InputError('請輸入 Shell Script。');
+    settings.shell = choice(input.shell ?? 'sh', ['sh', 'bash', 'login'], 'Shell 類型');
+  } else {
+    const method = choice(input.method ?? 'GET', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'], 'HTTP 方法');
+    const url = string(input.url, 'HTTP 網址', 2048);
+    // 代入範例值驗證網址結構，實際發送前再驗證完整網址。
+    const sampleValues = { 'host.address': 'example.test', 'host.name': 'host', 'host.env': 'DEV',
+      ...(target === 'service' ? { 'service.name': 'service', 'service.address': 'http://example.test/health' } : {}) };
+    function checkVariables(value) {
+      return value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => {
+        if (!Object.hasOwn(sampleValues, key)) throw new InputError('無效的 HTTP 模板變數 ' + key + '。');
+        return sampleValues[key];
+      });
+    }
+    let parsed;
+    try { parsed = new URL(checkVariables(url)); }
+    catch (error) {
+      if (error instanceof InputError) throw error;
+      throw new InputError('請填寫完整的 HTTP(S) 網址或服務網址變數。');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new InputError('請填寫不含帳密的 HTTP(S) 網址。');
+    const headers = string(input.headers, 'HTTP Headers', 16384, false);
+    for (const line of headers.split(/\r?\n/).filter(Boolean)) {
+      if (!/^[!#$%&'*+.^_`|~\w-]+:\s*[^\r\n]*$/.test(line)) throw new InputError('HTTP Header 請每行使用 Name: value 的格式。');
+      checkVariables(line);
+    }
+    const body = typeof input.body === 'string' ? input.body : '';
+    if (body.length > 32768) throw new InputError('HTTP Body 過長。');
+    if (['GET', 'HEAD'].includes(method) && body) throw new InputError('GET 和 HEAD 請留空 Body。');
+    checkVariables(body);
+    settings.http = { method, url, headers, body };
+  }
+  return { ...settings, ...templateOutputSettings(input, mode) };
 }
 
 // 驗證 SSH 位址和埠號。
@@ -201,8 +325,8 @@ export async function saveEntity(store, user, kind, input, id) {
         break;
       case 'services': {
         record.hostId = choice(input.hostId, config.hosts.map(host => host.id), '所在主機');
-        record.check = choice(input.check, ['systemd', 'http'], '服務檢查方式');
-        record.address = string(input.address, '服務單元或 HTTP 網址', 2048);
+        record.check = choice(input.check, ['systemd', 'http', 'custom'], '服務檢查方式');
+        record.address = string(input.address, '服務檢查目標', 2048, record.check !== 'custom');
         if (record.check === 'systemd' && !/^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/.test(record.address)) {
           throw new InputError('systemd 單元名稱不正確。');
         }
@@ -238,23 +362,15 @@ export async function saveEntity(store, user, kind, input, id) {
         record.members = ids(input.members, available.map(member => member.id), '群組成員', 1);
         break;
       }
-      case 'templates':
-        record.target = choice(input.target, ['host', 'service'], '目標類型');
-        if (old && old.target !== record.target) throw new InputError('請新增一筆模板以使用不同目標類型。');
-        record.version = (old?.version || 0) + 1;
-        record.published = input.published === true;
-        record.elevated = record.target === 'host' && input.elevated === true;
-        record.envs = ids(input.envs || [], config.environments, '開放環境');
-        record.timeout = number(input.timeout ?? 15, 1, 120, '逾時秒數');
-        if (record.target === 'host') {
-          record.command = string(input.command, '命令', 4096);
-          record.parser = choice(input.parser || 'text', ['text', 'json', 'regex', 'key'], '解析方式');
-          record.selector = string(input.selector, '取值設定', 250, record.parser === 'regex' || record.parser === 'key');
-          if (record.parser === 'regex') {
-            try { new RegExp(record.selector, 'm'); } catch { throw new InputError('正規表示式格式有誤。'); }
-          }
+      case 'templates': {
+        Object.assign(record, templateSettings(config, input, old));
+        if (record.http) {
+          const { method, url, headers, body } = record.http;
+          record.http = { method, url };
+          if (headers || body) record.http.payload = store.encrypt(JSON.stringify({ headers, body }));
         }
         break;
+      }
       case 'suites':
         record.target = choice(input.target, ['host', 'service'], '目標類型');
         record.templates = ids(input.templates, config.templates.filter(item => item.target === record.target).map(item => item.id), '命令模板', 1);
@@ -401,6 +517,9 @@ function templateIssue(template, target, candidates, user) {
   }
   if (template.elevated && candidates.some(({ host }) => !host.sudo)) {
     return new InputError('部分目標主機尚未開啟 sudo 提權。', 403);
+  }
+  if (templateMode(template) === 'service' && candidates.some(({ record }) => !['systemd', 'http'].includes(record.check))) {
+    return new InputError('部分服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
   }
 }
 

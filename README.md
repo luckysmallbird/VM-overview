@@ -36,10 +36,50 @@ test -f .env || cp .env.example .env
 
 ## 新增服務及執行查詢
 
-- 到「主機與服務 → 服務」新增服務，選擇所在主機。選 systemd 時填單元名稱，例如 `nginx.service`。選 HTTP 時填完整健康檢查網址，例如 `http://web.internal:8080/health`。SSH 檢查走主機的跳板設定，HTTP 由網站伺服器直接連線。HTTP 2xx 表示健康，重新導向與其他狀態顯示為異常。
+- 到「主機與服務 → 服務」新增服務，選擇所在主機。選 systemd 時填單元名稱，例如 `nginx.service`。選 HTTP 時填完整健康檢查網址，例如 `http://web.internal:8080/health`。SSH 檢查走主機的跳板設定，HTTP 由網站伺服器直接連線。HTTP 2xx 表示健康，重新導向與其他狀態顯示為異常。Docker、資料庫等需要自行撰寫查詢的服務可選「自訂命令模板」，服務目標可填容器名稱、網址等或留空。
 - 首頁可查看部署關係。進到「主機」或「服務」頁再手動執行檢查。想一次檢查多台主機或多個服務，先到「群組」建立相應類型的群組，再從執行頁選擇它。
 - 選好目標後，命令選單會依模板發布狀態、環境和 sudo 權限載入可用項目。可先用內建的 Kernel、作業系統、CPU、磁碟或服務健康檢查。管理員可在「查詢設定」建立模板及命令群，並在發布前用範例輸出預覽解析結果。
 - 「執行結果」可查看各目標的成功、異常或未執行狀態。一般結果依環境授權顯示。提權結果僅管理員，以及仍具提權權限的該次執行者可查看。
+
+## 建立命令模板
+
+在「查詢設定 → 命令模板」選擇新增主機或服務模板。兩者共用執行、解析、測試與發布的編輯介面。
+
+### 執行方式
+
+- **SSH Shell Script / curl** 直接貼上單行命令或多行腳本，選擇 `sh`、`bash` 或 SSH 登入預設 Shell，並依需求使用 sudo。命令在目標主機上執行，經過主機的 SSH 跳板路徑。例如 `curl -sS http://localhost:8080/health` 會由遠端主機發送請求。
+- **HTTP Request** 填寫 URL、HTTP 方法（GET、POST、PUT、PATCH、DELETE、HEAD、OPTIONS）、Headers 與 Body。每個 Header 使用一行 `Name: value`，例如 `Content-Type: application/json`。HTTP 由網站伺服器發送，GET 和 HEAD 的 Body 留空。Header 與 Body 使用原有的 `CREDENTIAL_KEY` 加密後存入模板 JSON，只有管理員能讀取編輯內容。
+- **內建服務健康檢查** 依各服務設定發送 systemd 或 HTTP 檢查，與先前的服務模板相容。
+
+SSH 腳本可使用 `$VM_HOST`（主機位址）、`$VM_HOST_NAME`（主機名稱）、`$VM_ENV`（環境），以及服務模板中的 `$VM_SERVICE_NAME`（服務名稱）、`$VM_SERVICE_ADDRESS`（服務目標）。請用雙引號包住 Shell 變數，例如 `printf '%s\n' "$VM_SERVICE_NAME"`。HTTP 模板可在網址、Header、Body 填入 `{{host.address}}`、`{{host.name}}`、`{{host.env}}` 及服務模板的 `{{service.name}}`、`{{service.address}}`。HTTP 變數以原始文字代入，例如 `http://{{host.address}}:8080/health`，或直接使用值為完整網址的 `{{service.address}}`。
+
+### 擷取回傳資料
+
+每個模板最多可以設定 16 個輸出欄位。每個欄位可以獨立選擇 stdout、stderr、Exit Code（SSH），或 HTTP Response Body、HTTP 狀態碼（HTTP）。先依關鍵字篩選行，再選擇要擷取的行，最後選擇取值方式。可擷取文字、空白／逗號／Tab／自訂分隔符號的第幾個欄位、JSON 路徑、鍵值或正規表示式。行數從 1 開始，負數由末行往前計算。JSON 路徑支援巢狀物件與陣列索引，例如 `data.items.0.name`。
+
+例如在 SSH 模板填入 `df -h /`，將下列文字貼至原始輸出預覽。
+
+```text
+Filesystem Size Used Avail Use% Mounted on
+/dev/sda1   100G  30G  70G   30%  /
+```
+
+建立四個輸出欄位，皆選擇 stdout、最後一行、以空白分隔，並設定如下。
+
+| 顯示名稱 | 欄位位置 | 預覽結果 |
+|---|---:|---|
+| 總容量 | 2 | 100G |
+| 已使用 | 3 | 30G |
+| 剩餘容量 | 4 | 70G |
+| 使用率 | 5 | 30% |
+
+調整欄位或範例文字時會自動更新解析預覽。若沒有設定輸出欄位，會直接顯示完整文字。透過群組執行時，結果頁會以表格比較不同目標的解析欄位。
+
+### 測試及發布
+
+成功判定預設採 Exit Code 0 或 HTTP 2xx，也可指定狀態碼、要求回傳文字包含某段內容，或與解析欄位比對。文字及欄位判定同時要求命令正常退出或 HTTP 2xx。若欄位解析失敗，結果會顯示各欄位的錯誤原因。
+
+可直接貼上範例輸出及狀態碼預覽，或選擇一台已有的主機／服務，按「執行測試」並確認後實際發送當前編輯中的模板。測試輸出可繼續用來調整解析欄位，測試不會建立正式執行紀錄。確認結果後，在「發布與權限」設定逾時、開放環境及發布狀態，再儲存。既有的命令群依原順序執行各模板。
 
 ## 使用者與授權
 

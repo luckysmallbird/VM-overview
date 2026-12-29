@@ -1,10 +1,12 @@
 import { html, button, select, option, options, names, credentialKinds, sshOptions, sshCredentialName,
   editorFields, formValue, configureRoster } from './forms.js';
+import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js';
 
 const root = document.querySelector('#app');
 let config;
 let refreshTimer;
 const targets = { host: '主機', service: '服務' };
+const templateModes = { ssh: 'SSH Script', http: 'HTTP Request', service: '內建服務檢查' };
 const managementSections = [
   { label: '主機與服務', sections: ['hosts', 'services'] },
   { label: '查詢設定', sections: ['templates', 'suites'] },
@@ -268,7 +270,9 @@ function inventory(main, key, id) {
     const details = '<dl class="facts"><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
       (target === 'host' ? '<dt>部署的服務</dt><dd class="pills">' +
         (services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('') || '—') + '</dd>'
-        : '<dt>所在主機</dt><dd>' + anchor(path('hosts', host.id), host.name) + '</dd>') + '</dl>';
+      : '<dt>所在主機</dt><dd>' + anchor(path('hosts', host.id), host.name) + '</dd>' +
+        (record.check ? '<dt>檢查方式</dt><dd>' + html({ http: 'HTTP', systemd: 'SSH / systemd', custom: '自訂命令模板' }[record.check]) +
+          '</dd><dt>檢查目標</dt><dd>' + html(record.address) + '</dd>' : '')) + '</dl>';
     main.innerHTML = pageTitle(record.name, targets[target] + '明細') + panel(details +
       actionRow(action(path(key), '回到清單') + (admin() ? action(path('manage', key, id), '編輯設定') : '')));
     runForm(main, target, record);
@@ -626,12 +630,15 @@ function configureServiceEditor(form) {
   // 切換服務檢查方式的輸入格式與說明。
   function update() {
     const http = method.value === 'http';
-    label.textContent = http ? 'HTTP(S) 健康檢查網址' : 'systemd 單元名稱';
-    address.placeholder = http ? 'http://web.internal:8080/health' : 'nginx.service';
+    const custom = method.value === 'custom';
+    label.textContent = http ? 'HTTP(S) 健康檢查網址' : custom ? '服務目標（選填）' : 'systemd 單元名稱';
+    address.placeholder = http ? 'http://web.internal:8080/health' : custom ? 'my-container' : 'nginx.service';
     address.type = http ? 'url' : 'text';
+    address.required = !custom;
     help.textContent = http
       ? '網站伺服器會直接連到這個網址。HTTP 2xx 表示健康，重新導向與其他狀態會顯示異常。'
-      : '網站透過所選主機的 SSH 路徑查詢 systemd。請填入服務單元名稱，例如 nginx.service。';
+      : custom ? '使用自訂的 SSH 或 HTTP 命令模板執行檢查。可填容器名稱、網址等，模板能透過服務目標變數取得。'
+        : '網站透過所選主機的 SSH 路徑查詢 systemd。請填入服務單元名稱，例如 nginx.service。';
   }
   method.addEventListener('change', update);
   update();
@@ -658,15 +665,22 @@ function configureUserEditor(form) {
 }
 
 // 顯示設定表單，處理儲存以及模板解析預覽。
-function renderEditor(main, kind, id, target, back) {
-  const item = id === 'new' ? {} : byId(kind, id);
+async function renderEditor(main, kind, id, target, back) {
+  let item = id === 'new' ? {} : byId(kind, id);
   if (!item || (kind === 'groups' && id !== 'new' && !admin() && item.owner !== config.user.id)) return missing(main);
+  if (kind === 'templates') {
+    if (!(item.target || target) || !targets[item.target || target]) return missing(main);
+    if (id !== 'new') {
+      item = await api('templates/' + encodeURIComponent(id));
+      if (!main.isConnected) return;
+    }
+  }
   if (kind === 'services' && !config.hosts.length) {
     main.innerHTML = pageTitle('新增服務', '請先建立服務所在的主機。') + action(path('manage', 'hosts', 'new'), '新增主機');
     return;
   }
   const supportsSsh = kind === 'hosts' || kind === 'jumps';
-  main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (kind === 'groups' ? targets[target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
+  main.innerHTML = pageTitle((id === 'new' ? '新增' : '編輯') + (['groups', 'templates'].includes(kind) ? targets[item.target || target] : '') + names[kind], item.name || item.username || '填寫設定並儲存。') +
     panel('<form id="editor">' + banner + '<div class="form-grid">' + editorFields(config, kind, item, item.target || target) +
       '</div><div class="form-actions actions"><button type="submit" class="btn btn-primary" data-save-settings>儲存</button>' +
       action(back, '返回') + '</div></form>' + (supportsSsh ? '<form id="ssh-credential-form"></form>' : '') +
@@ -681,6 +695,7 @@ function renderEditor(main, kind, id, target, back) {
   }
   if (kind === 'services') configureServiceEditor(form);
   if (kind === 'users') configureUserEditor(form);
+  if (kind === 'templates') configureTemplateEditor(form, api);
   if (kind === 'credentials') {
     const type = form.elements.kind;
     const keyField = form.querySelector('[data-secret="privateKey"]');
@@ -697,16 +712,8 @@ function renderEditor(main, kind, id, target, back) {
     type.addEventListener('change', updateFields);
     updateFields();
   }
-  form.querySelector('[data-preview]')?.addEventListener('click', async () => {
-    const { parser, selector, sample } = formValue(form);
-    const result = form.querySelector('[data-preview-result]');
-    result.hidden = false;
-    try {
-      const preview = await api('preview', 'POST', { parser, selector, sample });
-      result.textContent = typeof preview.value === 'string' ? preview.value : JSON.stringify(preview.value, null, 2);
-    } catch (error) { result.textContent = error.message; }
-  });
   attachSubmit(form, async data => {
+    if (kind === 'templates') data = templateFormValue(form);
     verifySsh?.(data);
     if (kind === 'hosts') applySudoMode(data);
     delete data.sample;
@@ -779,7 +786,8 @@ function managementList(main, section) {
   const rows = config[section].map(item => {
     let detail = targeted ? targets[item.target] : item.role || item.env ||
       (section === 'services' ? hostFor(item)?.name : item.host);
-    if (section === 'templates') detail += item.published ? ' · 已發布' : ' · 草稿';
+    if (section === 'templates') detail += ' · ' + templateModes[item.mode || (item.target === 'service' ? 'service' : 'ssh')] +
+      (item.published ? ' · 已發布' : ' · 草稿');
     if (section === 'users') detail += item.active ? ' · 已啟用' : ' · 已停用';
     const remove = section === 'users' ? '' : deleteControl(section, item);
     return [html(item.name || item.username), html(detail || '—'), actionRow(action(path('manage', section, item.id), '編輯') + remove)];
@@ -924,12 +932,31 @@ function management(main, kind, id, type) {
 // 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
 function stepDetails(step) {
   if (step.status === 'restricted') return '<div class="step muted">' + html(step.name) + ' · 僅管理員或有權查看的執行者可讀取。</div>';
-  const result = step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
-  const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>退出碼 ' + html(step.exitCode) +
-    '</p><pre>stdout\n' + html(step.stdout) + '\n\nstderr\n' + html(step.stderr) + '</pre></details>' : '';
+  const result = step.fields?.length ? table(step.fields.map(field => field.name), [step.fields.map(fieldValue)])
+    : step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
+  const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>' +
+    (step.httpStatus !== undefined ? 'HTTP ' + html(step.httpStatus) + '</p><pre>' + html(step.stdout)
+      : '退出碼 ' + html(step.exitCode) + '</p><pre>stdout\n' + html(step.stdout) + '\n\nstderr\n' + html(step.stderr)) + '</pre></details>' : '';
   return '<div class="step"><div class="step-title"><strong>' + html(step.name) + '</strong>' + status(step.status) +
     '<small class="muted">' + html(date(step.checkedAt)) + '</small></div>' +
     (step.message ? '<p>' + html(step.message) + '</p>' : '') + result + output + '</div>';
+}
+
+// 將批次執行的同一模板欄位並排呈現，便於比較不同主機及服務。
+function comparisonTables(run) {
+  if (run.results.length < 2) return '';
+  const count = Math.max(0, ...run.results.map(result => result.steps.length));
+  const panels = [];
+  for (let index = 0; index < count; index += 1) {
+    const steps = run.results.map(result => result.steps[index]);
+    const columns = [...new Set(steps.flatMap(step => (step?.fields || []).map(field => field.name)))];
+    if (!columns.length) continue;
+    const name = steps.find(step => step?.fields?.length).name;
+    const rows = run.results.map((result, row) => [html(result.name), ...columns.map(name => fieldValue(steps[row]?.fields?.find(field => field.name === name))),
+      status(steps[row]?.status || result.status)]);
+    panels.push(panel('<h2 class="panel-title">' + html(name) + ' · 批次比較</h2>' + table(['目標', ...columns, '狀態'], rows)));
+  }
+  return panels.join('');
 }
 
 // 以目前可查看的目標數量摘要執行結果。
@@ -960,6 +987,7 @@ async function results(main, id) {
   main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
     panel(actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
       (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
+    comparisonTables(run) +
     run.results.map(result => panel('<div class="tool-row"><h2 class="panel-title">' + html(result.name) +
       (run.target === 'service' ? ' · ' + html(result.hostName) : '') + '</h2>' + actionRow(envBadge(result.env) + status(result.status)) +
       '</div><div class="steps">' + result.steps.map(stepDetails).join('') + '</div>')).join('');
@@ -989,8 +1017,8 @@ async function render() {
   const main = layout(page);
   if (page === '') overview(main);
   else if (page === 'hosts' || page === 'services') inventory(main, page, one);
-  else if (page === 'groups') groupPage(main, one, two);
-  else if (page === 'manage') management(main, one, two, three);
+  else if (page === 'groups') await groupPage(main, one, two);
+  else if (page === 'manage') await management(main, one, two, three);
   else if (page === 'runs') await results(main, one);
   else missing(main);
 }

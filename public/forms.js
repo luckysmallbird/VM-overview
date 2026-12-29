@@ -167,6 +167,78 @@ function sshConnectionTest(fingerprint) {
     '<button class="btn btn-primary" type="button" data-confirm-fingerprint>確認指紋並測試登入</button></div></section>';
 }
 
+// 產生一個可組合關鍵字、行數與解析方式的輸出欄位。
+function outputField(field = {}) {
+  const line = field.line ?? 0;
+  const lineMode = line === 0 ? 'all' : line === 1 ? 'first' : line === -1 ? 'last' : 'specific';
+  return '<fieldset class="settings-section form-grid" data-output-field><div class="full tool-row">' +
+    '<strong>輸出欄位</strong><button class="btn btn-outline-secondary" type="button" data-remove-field>移除</button></div>' +
+    input('ruleName', '顯示名稱', field.name) +
+    select('ruleSource', '資料來源', [['stdout', 'stdout / HTTP Body'], ['stderr', 'stderr'], ['exitCode', 'Exit Code'], ['httpStatus', 'HTTP 狀態碼']], field.source ?? 'stdout') +
+    input('ruleFilter', '只保留包含此文字的行（選填）', field.filter, 'text', false) +
+    select('ruleLineMode', '擷取行數', [['all', '全部'], ['first', '第一行'], ['last', '最後一行'], ['specific', '指定行數']], lineMode) +
+    '<div data-rule-line>' + input('ruleLine', '行數（負數從最後往前算）', line || 1, 'number') + '</div>' +
+    select('ruleParser', '取值方式', [['text', '文字'], ['split', '以分隔符號取欄位'], ['json', 'JSON 欄位'], ['key', '鍵值（KEY=value）'], ['regex', '正規表示式']], field.parser ?? 'text') +
+    '<div class="full form-grid" data-rule-split>' + select('ruleSeparator', '分隔符號', [['whitespace', '空白（連續空白合併）'], ['comma', '逗號'], ['tab', 'Tab'], ['custom', '自訂']], field.separator ?? 'whitespace') +
+    '<div data-rule-delimiter>' + input('ruleDelimiter', '自訂分隔符號', field.delimiter) + '</div>' + input('ruleColumn', '第幾個欄位（從 1 開始）', field.column ?? 1, 'number') + '</div>' +
+    '<div class="full" data-rule-selector>' + input('ruleSelector', '取值設定', field.selector, 'text', false) + '<small class="muted" data-selector-help></small></div></fieldset>';
+}
+
+// 以同一套頁面編輯主機及服務模板，舊版模板會帶入原先的取值規則。
+function templateEditor(config, item, target) {
+  const mode = item.mode || (item.id && target === 'service' ? 'service' : 'ssh');
+  const fields = item.fields || (item.id && target === 'host' && !item.mode ? [{ name: '結果', parser: item.parser || 'text', selector: item.selector }] : []);
+  const condition = item.condition || { type: 'default' };
+  const candidates = config[target === 'host' ? 'hosts' : 'services'].map(record => {
+    const host = target === 'host' ? record : config.hosts.find(item => item.id === record.hostId);
+    return [record.id, record.name + ' · ' + (target === 'service' ? host?.name + ' · ' : '') + host?.env];
+  });
+  const modes = [['ssh', 'SSH Shell Script / curl'], ['http', 'HTTP Request']];
+  if (target === 'service') modes.push(['service', '內建服務健康檢查']);
+  return '<section class="full settings-section form-grid"><h2 class="panel-title full">執行方式</h2>' +
+    input('name', '模板名稱', item.name) + select('mode', '執行類型', modes, mode) +
+    '<fieldset class="full form-grid" data-template-mode="ssh">' +
+    select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
+    checkbox('elevated', '以 sudo 執行', item.elevated) +
+    '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
+    '<p class="full muted">在目標主機上執行，可直接貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</p>' +
+    '<details class="full"><summary>可用的 Shell 變數</summary><p class="muted">請以雙引號包住變數，例如 <code>"$VM_HOST"</code>。<br><code>$VM_HOST</code> 主機位址、<code>$VM_HOST_NAME</code> 主機名稱、<code>$VM_ENV</code> 環境' +
+    (target === 'service' ? '、<code>$VM_SERVICE_NAME</code> 服務名稱、<code>$VM_SERVICE_ADDRESS</code> 服務的檢查目標' : '') + '。</p></details></fieldset>' +
+    '<fieldset class="full form-grid" data-template-mode="http">' +
+    select('method', 'HTTP 方法', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(method => [method, method]), item.http?.method ?? 'GET') +
+    input('url', 'HTTP(S) 網址', item.http?.url || (target === 'service' ? '{{service.address}}' : '')) +
+    '<div class="full">' + textarea('headers', 'Headers（每行一組 Name: value）', item.http?.headers) + '</div>' +
+    '<div class="full" data-http-body>' + textarea('body', 'Body（選填）', item.http?.body) + '</div>' +
+    '<p class="full muted">由網站伺服器直接發送 HTTP 請求。回應內容可使用下方的文字或 JSON 解析。</p>' +
+    '<details class="full"><summary>可用的 HTTP 變數</summary><p class="muted"><code>{{host.address}}</code> 主機位址、<code>{{host.name}}</code> 主機名稱、<code>{{host.env}}</code> 環境' +
+    (target === 'service' ? '、<code>{{service.name}}</code> 服務名稱、<code>{{service.address}}</code> 服務的檢查目標' : '') + '。可用於網址、Header 及 Body。</p></details></fieldset>' +
+    '<div class="full" data-template-mode="service"><p>依個別服務的設定執行 systemctl is-active 或 HTTP 健康檢查。</p>' +
+    '<a href="#/manage/services" class="btn btn-outline-secondary">開啟服務設定</a></div></section>' +
+    '<section class="full settings-section" data-template-output><div class="tool-row"><h2 class="panel-title">輸出欄位</h2>' +
+    '<button type="button" class="btn btn-outline-secondary" data-add-field>新增輸出欄位</button></div>' +
+    '<p class="muted settings-body">每個欄位可以先篩選文字及行數，再擷取所需資料。未設定欄位時會顯示完整文字。</p>' +
+    '<div class="output-fields" data-output-fields>' + fields.map(outputField).join('') + '</div><template data-output-field-template>' + outputField() + '</template><datalist id="json-paths"></datalist></section>' +
+    '<section class="full settings-section form-grid" data-template-condition><h2 class="panel-title full">成功判定</h2>' +
+    select('conditionType', '判定方式', [['default', '預設（Exit Code 0 / HTTP 2xx）'], ['exitCode', '指定 Exit Code'], ['httpStatus', '指定 HTTP 狀態碼'], ['contains', '回傳文字包含'], ['fieldEquals', '輸出欄位等於'], ['fieldContains', '輸出欄位包含']], condition.type) +
+    '<div data-condition-field>' + select('conditionField', '比較欄位', fields.map(field => [field.name, field.name]), condition.field) + '</div>' +
+    '<div data-condition-expected>' + input('conditionExpected', '預期值', condition.expected, 'text', false) + '</div>' +
+    '<p class="full muted">文字及欄位判定也要求命令正常退出或 HTTP 2xx。</p></section>' +
+    '<section class="full settings-section"><h2 class="panel-title">測試與預覽</h2><div class="form-grid settings-body">' +
+    select('testTarget', '實際測試目標', candidates, '', true) +
+    '<div class="actions"><button type="button" class="btn btn-outline-secondary" data-test-template>執行測試</button></div>' +
+    '<p class="full muted" data-template-test-message role="status">可先貼上範例輸出預覽，或選擇一個目標實際執行尚未儲存的模板。</p>' +
+    '<div class="full" data-template-test-result></div><div class="full template-preview" data-template-sample>' +
+    '<div><h3 class="panel-title">原始輸出</h3><label class="field settings-body"><span data-sample-label>stdout</span><textarea name="sample" class="form-control code-input" rows="8" spellcheck="false" placeholder="在此貼上範例輸出"></textarea></label>' +
+    '<div data-sample-ssh>' + textarea('sampleStderr', 'stderr（選填）') + input('sampleExitCode', 'Exit Code', 0, 'number', false) + '</div>' +
+    '<div data-sample-http>' + input('sampleHttpStatus', 'HTTP 狀態碼', 200, 'number', false) + '</div>' +
+    '<button type="button" class="btn btn-outline-secondary form-actions" data-preview>預覽解析</button></div>' +
+    '<div><h3 class="panel-title">解析結果</h3><div class="settings-body" data-preview-result role="status"><p class="muted">輸入範例或執行測試後顯示。</p></div></div></div></div></section>' +
+    '<details class="full settings-section"' + (!item.id ? ' open' : '') + '><summary>發布與權限</summary><div class="form-grid settings-body">' +
+    input('timeout', '逾時秒數（1–120）', item.timeout ?? 15, 'number') + checkbox('published', '發布模板', item.published ?? false) +
+    roster('envs', '開放環境（留空代表不限）', values(config.environments), item.envs) +
+    '<p class="full muted">發布後，符合目標、環境和提權權限的帳號可以執行。</p></div></details>';
+}
+
 // 依資料種類與目標類型產生設定表單欄位。
 export function editorFields(config, kind, item, target) {
   const envs = values(config.environments);
@@ -191,7 +263,7 @@ export function editorFields(config, kind, item, target) {
     }
     case 'services':
       return main + select('hostId', '所在主機', config.hosts.map(host => [host.id, host.name + ' · ' + host.env]), item.hostId) +
-        select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查']], item.check ?? 'systemd') +
+        select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查'], ['custom', '自訂命令模板']], item.check ?? 'systemd') +
         input('address', '檢查目標', item.address) + '<p class="full muted" id="service-check-help"></p>';
     case 'credentials':
       return main + select('kind', '類型', Object.entries(credentialKinds), item.kind ?? 'password') +
@@ -212,18 +284,7 @@ export function editorFields(config, kind, item, target) {
           .map(template => [template.id, template.name + (template.published ? '' : '（草稿）')]), item.templates) +
         '<p class="full muted">命令會依這裡的順序執行。命令群內的每份模板都發布且適用於目標後，才會出現在執行選單。</p>';
     case 'templates':
-      return main + targetField + input('timeout', '逾時秒數（1–120）', item.timeout ?? 15, 'number') +
-        checkbox('published', '發布模板', item.published ?? false) +
-        '<p class="full muted">發布後，符合目標及環境權限的人才可以執行。</p>' +
-        (target === 'host' ? checkbox('elevated', '以 sudo 執行', item.elevated) +
-          textarea('command', '遠端命令', item.command, true) +
-          select('parser', '解析方式', [['text', '純文字'], ['json', 'JSON'], ['key', '鍵值'], ['regex', '正規表示式']], item.parser ?? 'text') +
-          input('selector', 'JSON 欄位路徑、鍵名或正規表示式', item.selector, 'text', false) +
-          '<p class="full muted">純文字會顯示完整輸出。JSON 欄位可填 system.kernel，鍵值可填 VERSION，正規表示式會優先取第一個捕獲群組。</p>' +
-          '<div class="full"><details><summary>預覽輸出解析</summary>' + textarea('sample', '範例輸出') +
-          '<button type="button" class="btn btn-outline-secondary" data-preview>預覽解析</button><pre data-preview-result hidden></pre></details></div>'
-          : '<p class="full muted">服務模板控制逾時及開放環境。檢查方式和目標在各服務的設定中指定。</p>') +
-        roster('envs', '開放環境（留空代表不限）', envs, item.envs);
+      return targetField + templateEditor(config, item, target);
     case 'users':
       return input('username', '登入帳號', item.username) +
         select('role', '角色', [['admin', 'admin'], ['dev', 'dev'], ['viewer', 'viewer']], item.role ?? 'viewer') +
