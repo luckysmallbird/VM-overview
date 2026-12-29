@@ -44,7 +44,7 @@ export function visibleConfiguration(config, user) {
   const visible = {
     environments: admin ? config.environments : config.environments.filter(env => canView(user, env)),
     hosts: hosts.filter(host => canView(user, host.env)).map(host => ({
-      ...(admin ? host : { id: host.id, name: host.name, env: host.env }),
+      ...(admin ? host : { id: host.id, name: host.name, host: host.host, env: host.env }),
       rootEnabled: hasElevation(host),
     })),
     services: services.filter(service => {
@@ -482,6 +482,7 @@ export async function planHostImport(config, user, records) {
       const saved = find(stagedConfig.hosts, id);
       if (!old && row.id) saved.id = row.id;
       preview.name = saved.name;
+      preview.host = saved.host;
       preview.rootEnabled = hasElevation(saved);
       preview.changes = hostImportChanges(config, old, saved);
       preview.action = !old ? 'create' : preview.changes.length ? 'update' : 'unchanged';

@@ -59,6 +59,14 @@ button:disabled { cursor: wait; opacity: .65; }
 .pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .pill { display: inline-block; background: var(--soft); color: var(--accent-ink); border-radius: 6px; padding: 2px 8px; font-size: .88rem; text-decoration: none; overflow-wrap: anywhere; }
 a.pill:hover { background: var(--accent-soft); color: var(--accent-ink); }
+.host-address {
+  color: var(--muted);
+  font-size: .92rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
 .root-badge {
   margin-inline-start: .45rem;
   background: #f1ebfa;

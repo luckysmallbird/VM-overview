@@ -101,9 +101,10 @@ export function formValue(form) {
 
 // 將資料清單轉成 ID 和顯示名稱的選項。
 const listed = values => values.map(item => [item.id, item.name || item.username]);
-// 原生下拉選單以純文字標示可提權的主機。
+// 供目標選擇器與確認訊息共用的主機名稱、位址及提權標記。
 export function hostOption(host) {
-  return host ? host.name + (host.rootEnabled ? ' [root]' : '') : '—';
+  if (!host) return '—';
+  return host.name + (host.host ? ' · ' + host.host : '') + (host.rootEnabled ? ' [root]' : '');
 }
 
 // 依服務的所在主機提供環境與提權標記，保留原始 ID 供提交。
@@ -134,7 +135,7 @@ export function targetPicker(config, target, name, label, selected = [], groups 
     '<span>' + html(text) + (env ? ' · ' + html(env) : '') + '</span></label>').join('');
   return '<fieldset class="field full target-picker" data-picker' + (multiple ? ' data-members' : '') + '>' +
     '<legend>' + html(label) + '</legend>' + switcher +
-    '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋名稱" placeholder="搜尋名稱">' +
+    '<div class="picker-filters"><input type="search" class="form-control" aria-label="搜尋名稱或主機位址" placeholder="搜尋名稱或主機位址">' +
     '<select class="form-select" aria-label="篩選環境" data-env-filter>' + option('', '全部環境', '') +
     options(config.environments.map(env => [env, env])) + '</select></div>' +
     '<div class="tool-row"><span class="muted" role="status" data-picked-summary></span>' +

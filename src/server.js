@@ -242,7 +242,8 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
         .find(record => record.id === result.targetId));
       if (!admin && (!currentHost || !canView(user, result.env) || !canView(user, currentHost.env))) return [];
       // 服務搬遷後，避免把新主機的標籤套到紀錄中的舊主機。
-      const sameHost = currentHost && (run.target === 'host' || currentHost.name === result.hostName);
+      const sameHost = currentHost && (run.target === 'host' || currentHost.name === result.hostName) &&
+        (!result.hostAddress || currentHost.host === result.hostAddress);
       const status = run.status === 'failed' && result.status === 'queued' ? 'skipped' : result.status;
       const steps = result.steps.map(step => step.elevated && !mayReadElevated
         ? { name: '提權結果', status: 'restricted', checkedAt: step.checkedAt }
@@ -322,7 +323,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   // 記錄目標與模板版本，用來偵測排隊期間的變更。
   function runSignature(selected) {
     return JSON.stringify({
-      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env]),
+      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env, host.host]),
       templates: selected.templates.map(template => [template.id, template.version]),
     });
   }
@@ -342,7 +343,8 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       id: randomUUID(), target: selected.target, submittedBy: req.account.username, submittedById: req.account.id, status: 'queued',
       createdAt: new Date().toISOString(),
       results: selected.candidates.map(({ record, host }) => ({
-        targetId: record.id, name: record.name, hostName: host.name, env: host.env, status: 'queued', steps: [],
+        targetId: record.id, name: record.name, hostName: host.name, hostAddress: host.host,
+        env: host.env, status: 'queued', steps: [],
       })),
     };
     pending.set(run.id, true);
