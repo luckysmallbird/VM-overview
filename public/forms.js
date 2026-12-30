@@ -11,10 +11,11 @@ export function byName(items) {
 // 轉義文字中的 HTML 特殊字元。
 export const html = value => String(value ?? '').replace(/[&<>"']/g, symbol => escapeMap[symbol]);
 // 產生一個選項，依目前的值決定是否選取。
-export const option = (value, label, current) =>
-  '<option value="' + html(value) + '"' + (value === current ? ' selected' : '') + '>' + html(label) + '</option>';
+export const option = (value, label, current, unpublished = false) =>
+  '<option value="' + html(value) + '"' + (value === current ? ' selected' : '') +
+  (unpublished ? ' data-unpublished' : '') + '>' + html(label) + '</option>';
 // 將值和標籤清單轉成下拉選項。
-export const options = (values, current) => values.map(([value, label]) => option(value, label, current)).join('');
+export const options = (values, current) => values.map(([value, label, unpublished]) => option(value, label, current, unpublished)).join('');
 // 產生指定樣式和類型的按鈕。
 export const button = (label, type = 'submit', variant = 'primary') =>
   '<button type="' + type + '" class="btn btn-' + variant + '">' + html(label) + '</button>';
@@ -548,7 +549,7 @@ export function editorFields(config, kind, item, target) {
     case 'suites':
       return main + targetField + roster('templates', '模板執行順序',
         byName(config.templates.filter(template => template.target === target))
-          .map(template => [template.id, template.name + (template.published ? '' : '（草稿）')]), item.templates) +
+          .map(template => [template.id, template.name + (template.published ? '' : '（未發布）'), !template.published]), item.templates) +
         '<p class="full muted">命令會依這裡的順序執行。命令群內的每份模板都發布且適用於目標後，才會出現在執行選單。</p>';
     case 'templates':
       return targetField + '<div class="full template-editor">' + templateEditor(config, item, target) + '</div>';

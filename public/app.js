@@ -1035,23 +1035,40 @@ function attachDelete(main, kind, redraw) {
   }));
 }
 
+// 依命令群的執行順序列出未發布的模板，方便直接從清單確認。
+function commandCells(section, item) {
+  const name = html(item.name);
+  const target = targets[item.target];
+  if (section === 'templates') {
+    const mode = item.mode || (item.target === 'service' ? 'service' : 'ssh');
+    const detail = html(target + ' · ' + templateModes[mode]);
+    if (item.published) return [name, detail + ' · 已發布'];
+    return ['<strong class="unpublished">' + name + '</strong>',
+      detail + ' · <span class="pill unpublished">未發布</span>'];
+  }
+  const drafts = item.templates.map(id => byId('templates', id)).filter(template => template && !template.published);
+  if (!drafts.length) return [name, html(target)];
+  const label = '<strong class="unpublished" data-sort-value="' + name + '">' + name + '</strong> ' +
+    '<span class="pill unpublished">' + drafts.length + ' 個未發布</span>';
+  return [label, html(target) + '<div class="unpublished command-drafts">' + drafts.map(template => html(template.name)).join('、') + '</div>'];
+}
+
 // 顯示管理清單及對應的新增、編輯操作。
 function managementList(main, section) {
   const targeted = section === 'templates' || section === 'suites';
-  const detailLabel = section === 'templates' ? '目標與發布狀態' : targeted ? '目標類型'
+  const detailLabel = section === 'templates' ? '目標與發布狀態' : targeted ? '目標與未發布模板'
     : section === 'users' ? '角色與狀態' : section === 'hosts' ? '環境'
     : section === 'services' ? '所在主機' : '位址';
   const rows = byName(config[section]).map(item => {
-    let detail = targeted ? targets[item.target] : item.role || item.env || item.host;
-    if (section === 'templates') detail += ' · ' + templateModes[item.mode || (item.target === 'service' ? 'service' : 'ssh')] +
-      (item.published ? ' · 已發布' : ' · 草稿');
+    const remove = section === 'users' ? '' : deleteControl(section, item);
+    const controls = actionRow(action(path('manage', section, item.id), '編輯') + remove);
+    if (targeted) return [...commandCells(section, item), controls];
+    let detail = item.role || item.env || item.host;
     if (section === 'users') {
       detail = roles[item.role] + (item.active ? ' · 已啟用' : ' · 已停用');
       if (item.role !== 'admin') detail += item.hostIds ? ' · 逐項授權' : ' · 環境授權（' + item.envs.join('、') + '）';
     }
-    const remove = section === 'users' ? '' : deleteControl(section, item);
     const label = section === 'hosts' ? hostLabel(item) : html(item.name || item.username);
-    const controls = actionRow(action(path('manage', section, item.id), '編輯') + remove);
     if (section === 'hosts') return [label, hostAddress(item), envBadge(item.env), controls];
     if (section === 'services') {
       const host = hostFor(item);
