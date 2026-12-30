@@ -1253,12 +1253,18 @@ function comparisonTables(run) {
   return panels.join('');
 }
 
-// 群名是展開入口，排序只使用名稱，避免將成員文字算進去。
+// 群名或名稱摘要是展開入口，排序不計入浮層中的完整名單。
 function runGroup(id, label, name, contents) {
   return '<div class="run-group" data-sort-value="' + html(name) + '">' +
     '<button type="button" aria-expanded="false" aria-controls="' + html(id) + '">' +
     '<small>' + html(label) + '</small>' + html(name) + '</button>' +
     '<div class="run-group-panel" id="' + html(id) + '" tabindex="0" hidden>' + contents + '</div></div>';
+}
+
+// 沒有群名時只列前三項，剩餘項目以數量表示。
+function runNamePreview(names) {
+  const preview = names.slice(0, 3).join('、');
+  return names.length > 3 ? preview + ' · 另有 ' + (names.length - 3) + ' 項' : preview;
 }
 
 // 由執行當時的資料組合清單及明細頁的目標與命令。
@@ -1267,25 +1273,27 @@ function runSelection(run) {
   const type = targets[run.target];
   const commands = run.commandNames;
   let target;
-  if (run.groupName) {
+  if (run.groupName || members.length > 1) {
+    const label = run.groupName ? type + '群' : run.legacy ? type + '群未記錄' : type;
+    const name = run.groupName || runNamePreview(members.map(member => member.name));
     const headings = run.target === 'service' ? ['服務', '所在主機', '主機位址'] : ['主機', '主機位址'];
     const rows = members.map(member => resultCells(run.target, member));
-    target = runGroup('targets-' + run.id, type + '群', run.groupName, table(headings, rows, { sortable: false }));
+    target = runGroup('targets-' + run.id, label, name, table(headings, rows, { sortable: false }));
+  } else if (members.length) {
+    const cells = resultCells(run.target, members[0]);
+    const name = cells.shift();
+    target = '<small>' + type + '</small>' + name + '<small>' + cells.join(' · ') + '</small>';
   } else {
-    const label = run.legacy && members.length > 1 ? type + '群未記錄' : type;
-    target = '<small>' + label + '</small>' + members.map(member => {
-      const cells = resultCells(run.target, member);
-      const name = cells.shift();
-      return '<div class="run-member">' + name + '<small>' + cells.join(' · ') + '</small></div>';
-    }).join('');
+    target = '<small>' + type + '</small>未記錄';
   }
   let command;
-  if (run.suiteName) {
+  if (run.suiteName || commands.length > 1) {
+    const label = run.suiteName ? '命令群' : run.legacy ? '命令群未記錄' : '執行命令';
+    const name = run.suiteName || runNamePreview(commands);
     const list = '<ol>' + commands.map(name => '<li>' + html(name) + '</li>').join('') + '</ol>';
-    command = runGroup('commands-' + run.id, '命令群', run.suiteName, list);
+    command = runGroup('commands-' + run.id, label, name, list);
   } else {
-    const label = run.legacy && commands.length > 1 ? '命令群未記錄' : commands.length > 1 ? '執行命令' : '命令模板';
-    command = '<small>' + label + '</small>' + (commands.map(name => '<div>' + html(name) + '</div>').join('') || '未記錄');
+    command = '<small>命令模板</small>' + html(commands[0] || '未記錄');
   }
   return [target, command];
 }
@@ -1363,7 +1371,7 @@ function runStatus(run) {
 async function results(main, id, previousSelection) {
   if (!id) {
     const data = await api('runs');
-    main.innerHTML = pageTitle('執行結果', '移到群組名稱上查看內容，選擇時間開啟明細。') + '<section class="panel run-history">' +
+    main.innerHTML = pageTitle('執行結果', '移到群名或名稱摘要上查看完整內容，選擇時間開啟明細。') + '<section class="panel run-history">' +
       table(['執行目標', '執行命令', '結果', '執行者', '時間'], data.map(run => [
         ...runSelection(run), runStatus(run) + '<small>' + html(runCounts(run)) + '</small>', html(run.submittedBy),
         '<time datetime="' + html(run.createdAt) + '">' + anchor(path('runs', run.id), date(run.createdAt)) + '</time>',

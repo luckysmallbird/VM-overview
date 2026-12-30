@@ -178,7 +178,6 @@ pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8p
 }
 .run-overview > div { padding: 14px 16px; border-radius: 10px; background: var(--soft); }
 .run-overview strong { display: block; margin-bottom: 6px; }
-.run-member + .run-member { margin-top: 8px; }
 .run-group { display: inline-block; max-width: 100%; }
 .run-group button {
   border: 0;
