@@ -6,6 +6,7 @@ const root = document.querySelector('#app');
 let config;
 let refreshTimer;
 const targets = { host: '主機', service: '服務' };
+const hostsPerPage = 10;
 const templateModes = { ssh: 'SSH Script', http: 'HTTP Request', service: '內建服務檢查' };
 const commandSections = ['templates', 'suites'];
 const managementSections = [
@@ -102,6 +103,11 @@ const panel = content => '<section class="panel panel-body">' + content + '</sec
 // 將同一組操作按鈕或連結排在一起。
 const actionRow = content => '<div class="actions">' + content + '</div>';
 
+// 分頁時只更新表格內容，保留欄位標題及鍵盤焦點。
+function tableRows(rows) {
+  return rows.map(cells => '<tr>' + cells.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('');
+}
+
 // 清單預先依指定欄位排列，操作欄和單筆輸出只顯示標題。
 function table(headings, rows, { initial = 0, descending = false, actions = false, sortable = true } = {}) {
   if (!rows.length) return blank('目前沒有資料');
@@ -112,7 +118,7 @@ function table(headings, rows, { initial = 0, descending = false, actions = fals
   });
   return '<div class="table-responsive"><table class="table"><thead><tr>' +
     headers.join('') +
-    '</tr></thead><tbody>' + rows.map(cells => '<tr>' + cells.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('') +
+    '</tr></thead><tbody>' + tableRows(rows) +
     '</tbody></table></div>';
 }
 
@@ -125,26 +131,34 @@ function cellValue(cell) {
   return /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : value;
 }
 
-// 移動已有的表格列，保留篩選結果、連結及操作按鈕的事件。
-function sortTable(header) {
+// 更新欄位標題的排序方向，供一般清單及分頁清單共用。
+function changeSort(header) {
   const table = header.closest('table');
-  const body = table.tBodies[0];
   const direction = header.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
-  const rows = Array.from(body.rows, row => ({ row, value: cellValue(row.cells[header.cellIndex]) }));
-  rows.sort((a, b) => {
-    if (a.value === null || b.value === null) return Number(a.value === null) - Number(b.value === null);
-    const order = typeof a.value === 'number' && typeof b.value === 'number'
-      ? a.value - b.value : compareNames(a.value, b.value);
-    return direction === 'ascending' ? order : -order;
-  });
   table.querySelector('th[aria-sort]')?.removeAttribute('aria-sort');
   header.setAttribute('aria-sort', direction);
+  return direction;
+}
+
+// 數字依大小比較，其他欄位沿用名稱的自然排序。
+function compareValues(a, b, direction) {
+  if (a === null || b === null) return Number(a === null) - Number(b === null);
+  const order = typeof a === 'number' && typeof b === 'number' ? a - b : compareNames(a, b);
+  return direction === 'ascending' ? order : -order;
+}
+
+// 移動已有的表格列，保留篩選結果、連結及操作按鈕的事件。
+function sortTable(header) {
+  const body = header.closest('table').tBodies[0];
+  const direction = changeSort(header);
+  const rows = Array.from(body.rows, row => ({ row, value: cellValue(row.cells[header.cellIndex]) }));
+  rows.sort((a, b) => compareValues(a.value, b.value, direction));
   body.append(...rows.map(item => item.row));
 }
 
 root.addEventListener('click', event => {
   const button = event.target.closest('button[data-sort-column]');
-  if (button) sortTable(button.closest('th'));
+  if (button && !button.closest('[data-host-list]')) sortTable(button.closest('th'));
 });
 
 // 產生標示 DEV、NXT、PRD 等環境的標籤。
@@ -198,18 +212,49 @@ function loginPage(message = '', warning = true) {
   });
 }
 
-// 用已載入的設定呈現主機與服務部署關係。
-function overview(main) {
+// 總覽與主機頁使用相同的環境標籤和複選方式。
+function environmentFilters() {
   const filters = [...config.environments].sort(compareNames).map(env =>
     '<button type="button" class="pill env-' + html(env.toLowerCase()) + '" data-env="' + html(env) +
     '" aria-pressed="false">' + html(env) + '</button>').join('');
-  const servicesByHost = new Map();
-  for (const service of byName(config.services)) {
-    if (!servicesByHost.has(service.hostId)) servicesByHost.set(service.hostId, []);
-    servicesByHost.get(service.hostId).push(service);
+  return '<div class="pills env-filters" role="group" aria-label="篩選環境">' +
+    '<button type="button" class="pill" data-env="" aria-pressed="true">全部</button>' + filters + '</div>';
+}
+
+// 以空集合表示全部環境，選取多個環境時取聯集。
+function bindEnvironmentFilters(container, draw) {
+  const buttons = container.querySelectorAll('.env-filters button');
+  const selected = new Set();
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      const env = button.dataset.env;
+      if (!env) selected.clear();
+      else if (selected.has(env)) selected.delete(env);
+      else selected.add(env);
+      for (const item of buttons) {
+        item.setAttribute('aria-pressed', String(item.dataset.env ? selected.has(item.dataset.env) : !selected.size));
+      }
+      draw();
+    });
   }
+  return selected;
+}
+
+// 依所在主機整理可查看的服務，供清單與搜尋共用。
+function servicesByHost() {
+  const deployments = new Map();
+  for (const service of byName(config.services)) {
+    if (!deployments.has(service.hostId)) deployments.set(service.hostId, []);
+    deployments.get(service.hostId).push(service);
+  }
+  return deployments;
+}
+
+// 用已載入的設定呈現主機與服務部署關係。
+function overview(main) {
+  const deployments = servicesByHost();
   const entries = byName(config.hosts).map(host => {
-    const services = servicesByHost.get(host.id) || [];
+    const services = deployments.get(host.id) || [];
     const labels = services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('');
     const terms = [host.name, host.host || '', host.env, ...services.map(service => service.name)];
     const cells = [hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env),
@@ -221,8 +266,7 @@ function overview(main) {
     '<section class="panel"><header class="panel-body overview-tools"><div class="tool-row">' +
     '<div class="inline-count" role="status"><span><strong data-host-count></strong> 台主機</span>' +
     '<span><strong data-service-count></strong> 項服務</span></div>' +
-    '<div class="pills env-filters" role="group" aria-label="篩選環境">' +
-    '<button type="button" class="pill" data-env="" aria-pressed="true">全部</button>' + filters + '</div></div>' +
+    environmentFilters() + '</div>' +
     '<input aria-label="搜尋主機、位址、環境或服務" id="search" class="search form-control" type="search" placeholder="搜尋主機、位址、環境或服務"></header>' +
     '<div id="overview-table">' + (rows.length ? table(['主機', '主機位址', '環境', '部署的服務'], rows) : '') + '</div>' +
     '<div data-no-results hidden>' + blank('找不到符合的主機或服務') + '</div>' +
@@ -230,8 +274,7 @@ function overview(main) {
       (admin() ? '<div class="panel-body">' + action(path('manage', 'hosts', 'new'), '新增主機') + '</div>' : '')) + '</section>';
   const search = main.querySelector('#search');
   const listing = main.querySelector('#overview-table');
-  const buttons = main.querySelectorAll('.env-filters button');
-  const selected = new Set();
+  const selected = bindEnvironmentFilters(main, draw);
   // 保留每台主機對應的表格列，排序後仍可直接篩選。
   listing.querySelectorAll('tbody tr').forEach((row, index) => {
     entries[index].row = row;
@@ -252,18 +295,6 @@ function overview(main) {
     main.querySelector('[data-service-count]').textContent = serviceCount;
     listing.hidden = !hostCount;
     main.querySelector('[data-no-results]').hidden = hostCount > 0 || !entries.length;
-  }
-  for (const button of buttons) {
-    button.addEventListener('click', () => {
-      const env = button.dataset.env;
-      if (!env) selected.clear();
-      else if (selected.has(env)) selected.delete(env);
-      else selected.add(env);
-      for (const item of buttons) {
-        item.setAttribute('aria-pressed', String(item.dataset.env ? selected.has(item.dataset.env) : !selected.size));
-      }
-      draw();
-    });
   }
   draw();
   search.addEventListener('input', draw);
@@ -367,6 +398,100 @@ function runForm(container, target, record) {
   });
 }
 
+// 先比對全部可見主機，再依目前的排序取出這一頁。
+function hostPage(entries, { query, environments, rootOnly, page, column, direction }) {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const matches = entries.filter(({ host, keywords }) =>
+    (!environments.size || environments.has(host.env)) && (!rootOnly || host.rootEnabled) &&
+    terms.every(term => keywords.some(value => value.includes(term))));
+  matches.sort((a, b) => compareValues(a.values[column], b.values[column], direction));
+  const start = page * hostsPerPage;
+  return { rows: matches.slice(start, start + hostsPerPage), total: matches.length, start };
+}
+
+// 主機清單只顯示當頁資料，執行目標仍由下方表單獨立選擇。
+function hostList(main) {
+  if (!config.hosts.length) {
+    main.insertAdjacentHTML('beforeend', panel(blank('目前沒有可查看的主機')));
+    return;
+  }
+  const deployments = servicesByHost();
+  const entries = byName(config.hosts).map(host => {
+    const services = deployments.get(host.id) || [];
+    const keywords = [host.name, host.host || '', host.env, ...services.map(service => service.name)];
+    return { host, keywords: keywords.map(value => value.toLocaleLowerCase()),
+      values: [host.name, host.host || null, host.env, services.length] };
+  });
+  const rows = items => items.map(({ host, values }) => [
+    hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env), String(values[3]),
+  ]);
+  const headings = ['主機', '主機位址', '環境', '服務數'];
+  main.insertAdjacentHTML('beforeend', '<section class="panel" data-host-list><header class="panel-body overview-tools">' +
+    '<div class="tool-row"><span class="muted" role="status" data-host-range></span>' + environmentFilters() + '</div>' +
+    '<div class="host-search"><input type="search" class="form-control" aria-label="搜尋主機、IP、環境或服務" ' +
+    'placeholder="搜尋主機、IP、環境或服務，例如 PRD nginx">' +
+    '<label class="check"><input type="checkbox" data-root-only>只看可用 root</label>' +
+    '<button type="button" class="btn btn-outline-secondary" data-clear-hosts>清除篩選</button></div></header>' +
+    table(headings, rows(entries.slice(0, hostsPerPage))) +
+    '<div data-no-hosts hidden>' + blank('找不到符合條件的主機', '請調整關鍵字或清除篩選。') + '</div>' +
+    '<div class="panel-body actions host-pagination" data-host-pages>' +
+    '<button type="button" class="btn btn-outline-secondary" data-previous>上一頁</button>' +
+    '<span class="muted" data-page-number></span>' +
+    '<button type="button" class="btn btn-outline-secondary" data-next>下一頁</button></div></section>');
+  const list = main.querySelector('[data-host-list]');
+  const search = list.querySelector('input[type=search]');
+  const rootOnly = list.querySelector('[data-root-only]');
+  const previous = list.querySelector('[data-previous]');
+  const next = list.querySelector('[data-next]');
+  const clear = list.querySelector('[data-clear-hosts]');
+  const environments = bindEnvironmentFilters(list, firstPage);
+  let page = 0;
+  let column = 0;
+  let direction = 'ascending';
+
+  // 切換條件或排序時回到第一頁，避免停留在超出範圍的頁面。
+  function firstPage() {
+    page = 0;
+    draw();
+  }
+
+  function draw() {
+    const result = hostPage(entries, { query: search.value, rootOnly: rootOnly.checked, environments, page, column, direction });
+    const end = result.start + result.rows.length;
+    list.querySelector('tbody').innerHTML = tableRows(rows(result.rows));
+    list.querySelector('.table-responsive').hidden = !result.total;
+    list.querySelector('[data-no-hosts]').hidden = Boolean(result.total);
+    list.querySelector('[data-host-range]').textContent = result.total
+      ? '第 ' + (result.start + 1) + '–' + end + ' 台，共 ' + result.total + ' 台' : '符合條件的主機共 0 台';
+    const pageCount = Math.ceil(result.total / hostsPerPage);
+    list.querySelector('[data-host-pages]').hidden = pageCount <= 1;
+    list.querySelector('[data-page-number]').textContent = '第 ' + (page + 1) + ' / ' + pageCount + ' 頁';
+    previous.disabled = page === 0;
+    next.disabled = end >= result.total;
+    clear.disabled = !search.value && !rootOnly.checked && !environments.size;
+  }
+
+  search.addEventListener('input', firstPage);
+  rootOnly.addEventListener('change', firstPage);
+  clear.addEventListener('click', () => {
+    search.value = '';
+    rootOnly.checked = false;
+    list.querySelector('[data-env=""]').click();
+    search.focus();
+  });
+  previous.addEventListener('click', () => { page -= 1; draw(); });
+  next.addEventListener('click', () => { page += 1; draw(); });
+  list.querySelectorAll('button[data-sort-column]').forEach(button => {
+    button.addEventListener('click', () => {
+      const header = button.closest('th');
+      column = header.cellIndex;
+      direction = changeSort(header);
+      firstPage();
+    });
+  });
+  draw();
+}
+
 // 顯示主機或服務清單，指定 ID 時切換至明細。
 function inventory(main, key, id) {
   const target = key === 'hosts' ? 'host' : 'service';
@@ -389,16 +514,26 @@ function inventory(main, key, id) {
     return;
   }
   const add = admin() ? anchor(path('manage', key, 'new'), '新增' + targets[target], 'btn btn-primary') : '';
-  main.innerHTML = '<div class="tool-row">' + pageTitle(targets[target] + '清單') + add + '</div>' +
-    '<p class="page-intro">瀏覽詳細資料，或選擇單一目標及群組執行。</p>' +
-    '<section class="panel">' + (target === 'host'
-      ? table(['主機', '主機位址', '環境', '服務數'], byName(config.hosts).map(host => [hostLabel(host, path(key, host.id)), hostAddress(host), envBadge(host.env),
-        String(config.services.filter(service => service.hostId === host.id).length)]))
-      : table(['服務', '所在主機', '主機位址', '環境'], byName(config.services).map(service => {
-        const host = hostFor(service);
-        return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env)];
-      }))) + '</section>';
+  const jump = target === 'host' && allowedToRun() && config.hosts.length
+    ? '<button type="button" class="btn btn-outline-secondary" data-jump-run>前往執行命令</button>' : '';
+  main.innerHTML = '<div class="tool-row">' + pageTitle(targets[target] + '清單') + (jump ? actionRow(jump + add) : add) + '</div>' +
+    '<p class="page-intro">瀏覽詳細資料，或選擇單一目標及群組執行。</p>';
+  if (target === 'host') hostList(main);
+  else {
+    const rows = byName(config.services).map(service => {
+      const host = hostFor(service);
+      return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env)];
+    });
+    main.insertAdjacentHTML('beforeend', '<section class="panel">' + table(['服務', '所在主機', '主機位址', '環境'], rows) + '</section>');
+  }
   runForm(main, target);
+  if (jump) {
+    main.querySelector('[data-jump-run]').addEventListener('click', () => {
+      const form = main.querySelector('#run-form');
+      form.closest('.panel').scrollIntoView({ block: 'start' });
+      form.querySelector('input[type=search]').focus({ preventScroll: true });
+    });
+  }
 }
 
 // 顯示查無資料的提示及返回首頁的連結。
