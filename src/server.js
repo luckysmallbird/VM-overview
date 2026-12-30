@@ -165,7 +165,12 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const settings = templateOutputSettings(req.body, mode);
     const output = mode === 'http' ? { stdout, httpStatus } : { stdout, stderr, exitCode };
     const { target, id } = req.body;
-    const values = id ? targetVariables(testCandidate(await store.configuration(), target, id), target) : {};
+    const candidate = id ? testCandidate(await store.configuration(), target, id) : null;
+    if (candidate) {
+      const issue = serviceTemplateIssue({ target, mode, fields: settings.fields }, [candidate]);
+      if (issue) throw issue;
+    }
+    const values = candidate ? targetVariables(candidate, target) : {};
     res.json(await evaluateOutput(output, settings, mode, values));
   });
 
@@ -353,7 +358,8 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   // 記錄目標與模板版本，用來偵測排隊期間的變更。
   function runSignature(selected) {
     return JSON.stringify({
-      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env, host.host]),
+      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env, host.host,
+        selected.target === 'service' ? record.port : null]),
       templates: selected.templates.map(template => [template.id, template.version]),
     });
   }

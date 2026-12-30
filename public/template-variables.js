@@ -4,6 +4,7 @@ export const variables = [
   { key: 'host.name', shell: 'VM_HOST_NAME', label: '主機名稱' },
   { key: 'host.env', shell: 'VM_ENV', label: '環境' },
   { key: 'service.name', shell: 'VM_SERVICE_NAME', label: '服務名稱' },
+  { key: 'service.port', shell: 'VM_SERVICE_PORT', label: '服務 Port' },
   { key: 'service.address', shell: 'VM_SERVICE_ADDRESS', label: '服務檢查目標' },
   { key: 'service.pm2Name', shell: 'VM_PM2_NAME', label: 'PM2 程序名稱' },
   { key: 'service.pm2Home', shell: 'VM_PM2_HOME', label: 'PM2_HOME' },
@@ -14,6 +15,7 @@ export function targetVariables({ host, record }, target) {
   const values = { 'host.address': host.host, 'host.name': host.name, 'host.env': host.env };
   if (target === 'service') {
     values['service.name'] = record.name;
+    if (record.port != null) values['service.port'] = record.port;
     values['service.address'] = record.address;
     if (record.check === 'pm2') {
       values['service.pm2Name'] = record.address;
@@ -39,4 +41,12 @@ export function outputVariableKeys(field) {
 export function requiresPm2({ mode, command, fields }) {
   return (mode === 'ssh' && /\$\{?VM_PM2_(?:NAME|HOME)\b/.test(command)) ||
     fields.some(field => outputVariableKeys(field).some(key => key.startsWith('service.pm2')));
+}
+
+// HTTP 內容加密後，仍可用儲存時記錄的需求檢查整批目標。
+export function requiresServicePort({ mode, command, http, fields = [] }) {
+  if (mode === 'ssh' && /\$\{?VM_SERVICE_PORT\b/.test(command)) return true;
+  if (mode === 'http' && http && (http.requiresPort || [http.url, http.headers, http.body]
+    .some(value => variableKeys(value ?? '').includes('service.port')))) return true;
+  return fields.some(field => outputVariableKeys(field).includes('service.port'));
 }

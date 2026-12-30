@@ -501,7 +501,8 @@ function inventory(main, key, id) {
     const host = target === 'host' ? record : hostFor(record);
     const services = target === 'host' ? byName(config.services.filter(service => service.hostId === id)) : [];
     const details = '<dl class="facts">' +
-      (target === 'service' ? '<dt>所在主機</dt><dd>' + hostLabel(host, path('hosts', host.id)) + '</dd>' : '') +
+      (target === 'service' ? '<dt>所在主機</dt><dd>' + hostLabel(host, path('hosts', host.id)) + '</dd>' +
+        '<dt>服務 Port</dt><dd>' + html(record.port ?? '—') + '</dd>' : '') +
       '<dt>主機位址</dt><dd>' + hostAddress(host) + '</dd><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
       (target === 'host' ? '<dt>部署的服務</dt><dd class="pills">' +
         (services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('') || '—') + '</dd>'
@@ -522,9 +523,10 @@ function inventory(main, key, id) {
   else {
     const rows = byName(config.services).map(service => {
       const host = hostFor(service);
-      return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env)];
+      return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host),
+        html(service.port ?? '—'), envBadge(host.env)];
     });
-    main.insertAdjacentHTML('beforeend', '<section class="panel">' + table(['服務', '所在主機', '主機位址', '環境'], rows) + '</section>');
+    main.insertAdjacentHTML('beforeend', '<section class="panel">' + table(['服務', '所在主機', '主機位址', '服務 Port', '環境'], rows) + '</section>');
   }
   runForm(main, target);
   if (jump) {
@@ -1207,7 +1209,7 @@ function managementList(main, section) {
     if (section === 'hosts') return [label, hostAddress(item), envBadge(item.env), controls];
     if (section === 'services') {
       const host = hostFor(item);
-      return [label, hostLabel(host), hostAddress(host), envBadge(host.env), controls];
+      return [label, hostLabel(host), hostAddress(host), html(item.port ?? '—'), envBadge(host.env), controls];
     }
     return [label, html(detail || '—'), controls];
   });
@@ -1215,7 +1217,7 @@ function managementList(main, section) {
     action(path('manage', section, 'new', target), '新增' + targets[target] + names[section])).join('')
     : action(path('manage', section, 'new'), '新增' + names[section]);
   const headings = section === 'hosts' ? ['主機', '主機位址', '環境', '操作']
-    : section === 'services' ? ['服務', '所在主機', '主機位址', '環境', '操作'] : ['名稱', detailLabel, '操作'];
+    : section === 'services' ? ['服務', '所在主機', '主機位址', '服務 Port', '環境', '操作'] : ['名稱', detailLabel, '操作'];
   main.insertAdjacentHTML('beforeend',
     '<section class="panel"><header class="panel-body"><div class="tool-row"><h2 class="panel-title">' + names[section] + '</h2>' + actionRow(additions) + '</div>' + banner +
     (section === 'users' ? '' : '<p class="muted">使用中的資料須先移除或更換相關設定，才能刪除。</p>') + '</header>' +

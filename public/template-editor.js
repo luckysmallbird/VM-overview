@@ -136,7 +136,8 @@ export function configureTemplateEditor(form, api, config) {
       return;
     }
     const values = targetVariables({ record, host }, target);
-    targetValues.textContent = variables.filter(item => Object.hasOwn(values, item.key)).map(item => {
+    targetValues.textContent = variables.filter(item => Object.hasOwn(values, item.key) ||
+      (target === 'service' && item.key === 'service.port')).map(item => {
       const token = '{{' + item.key + '}}';
       const name = mode.value === 'ssh' ? '$' + item.shell + '  /  ' + token : token;
       const value = values[item.key] || (item.key === 'service.pm2Home' ? '未指定，沿用登入環境' : '未設定');

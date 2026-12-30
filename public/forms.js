@@ -98,7 +98,10 @@ export function configureRoster(form) {
 export function formValue(form) {
   const result = Object.fromEntries(new FormData(form));
   for (const field of form.querySelectorAll('input[type=checkbox][name]')) result[field.name] = field.checked;
-  for (const field of form.querySelectorAll('input[type=number]')) result[field.name] = Number(field.value);
+  for (const field of form.querySelectorAll('input[type=number]')) {
+    if (field.name === 'port' && !field.required && field.value === '') continue;
+    result[field.name] = Number(field.value);
+  }
   for (const field of form.querySelectorAll('[data-roster]')) {
     result[field.dataset.roster] = [...field.querySelectorAll('.roster select')].map(item => item.value).filter(Boolean);
   }
@@ -432,7 +435,8 @@ function templateEditor(config, item, target) {
     '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
     '<div class="full template-command-tools">' + variablePicker(target, 'command') +
     '<small class="muted">選擇變數即可插入游標位置。群查時每個目標會帶入自己的值。</small></div>' +
-    '<small class="full muted">可貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</small>' +
+    (target === 'service' ? '<small class="full muted">在服務所在主機查詢本機 API，例如 <code>curl -fsS "http://127.0.0.1:$VM_SERVICE_PORT/health"</code>。每個服務會帶入自己的 Port。</small>'
+      : '<small class="full muted">可貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</small>') +
     (target === 'service' ? '<small class="full muted">例如 <code>pm2 status "$VM_PM2_NAME"</code>。若服務有設定 PM2_HOME，PM2 模板會自動套用。建議選擇 Bash 登入環境。</small>' : '') +
     '</fieldset>' +
     '<fieldset class="full form-grid" data-template-mode="http">' +
@@ -442,7 +446,9 @@ function templateEditor(config, item, target) {
     '<div class="full" data-http-body>' + textarea('body', 'Body（選填）', item.http?.body) + '</div>' +
     '<p class="full muted">由網站伺服器直接發送 HTTP 請求。回應內容可使用下方的文字或 JSON 解析。</p>' +
     '<details class="full"><summary>可用的 HTTP 變數</summary><p class="muted"><code>{{host.address}}</code> 主機位址、<code>{{host.name}}</code> 主機名稱、<code>{{host.env}}</code> 環境' +
-    (target === 'service' ? '、<code>{{service.name}}</code> 服務名稱、<code>{{service.address}}</code> 服務的檢查目標' : '') + '。可用於網址、Header 及 Body。</p></details></fieldset>' +
+    (target === 'service' ? '、<code>{{service.name}}</code> 服務名稱、<code>{{service.address}}</code> 服務的檢查目標、<code>{{service.port}}</code> 服務 Port' : '') + '。可用於網址、Header 及 Body。</p>' +
+    (target === 'service' ? '<p class="muted">例如 <code>http://{{host.address}}:{{service.port}}/health</code>。若 API 只接受本機連線，請改用 SSH 執行 curl。</p>' : '') +
+    '</details></fieldset>' +
     '<div class="full" data-template-mode="service"><p>依各服務的設定查詢 systemd、PM2 程序狀態或 HTTP 健康檢查網址。</p>' +
     '<a href="#/manage/services" class="btn btn-outline-secondary">開啟服務設定</a></div></section>' +
     '<section class="full settings-section" data-template-output><div class="tool-row"><h2 class="panel-title">輸出欄位</h2>' +
@@ -532,6 +538,8 @@ export function editorFields(config, kind, item, target) {
     }
     case 'services':
       return main + targetPicker(config, 'host', 'hostId', '所在主機', [item.hostId]) +
+        '<label class="field"><span>服務 Port（選填）</span><input class="form-control" name="port" type="number" min="1" max="65535" step="1" placeholder="例如 8080" value="' + html(item.port) + '">' +
+        '<small class="muted">填寫此服務在這台主機上的連接埠。命令使用 Port 變數時才需要填寫。</small></label>' +
         select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['pm2', 'SSH / PM2'],
           ['http', 'HTTP 健康檢查'], ['custom', '自訂命令模板']], item.check ?? 'systemd') +
         input('address', '檢查目標', item.address) + '<p class="full muted" id="service-check-help"></p>' +

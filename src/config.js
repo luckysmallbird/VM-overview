@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { variables, outputVariableKeys, requiresPm2 } from '../public/template-variables.js';
+import { variables, outputVariableKeys, requiresPm2, requiresServicePort } from '../public/template-variables.js';
 import { InputError, hashPassword, hasValidPasswordLength, minPasswordLength, maxPasswordLength } from './store.js';
 
 export const entities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites', 'users'];
@@ -62,7 +62,7 @@ export function visibleConfiguration(config, user) {
     services: services.filter(service => {
       const host = hostFor(config, 'service', service);
       return canAccessTarget(user, 'service', service, host);
-    }).map(service => admin ? service : { id: service.id, name: service.name, hostId: service.hostId }),
+    }).map(service => admin ? service : { id: service.id, name: service.name, hostId: service.hostId, port: service.port }),
   };
   visible.templates = templates.filter(template =>
     admin || (template.published && (!template.envs.length || template.envs.some(env => environments.has(env)))))
@@ -253,7 +253,7 @@ export function templateSettings(config, input, old) {
     const url = string(input.url, 'HTTP 網址', 2048);
     // 代入範例值驗證網址結構，實際發送前再驗證完整網址。
     const sampleValues = { 'host.address': 'example.test', 'host.name': 'host', 'host.env': 'DEV',
-      ...(target === 'service' ? { 'service.name': 'service', 'service.address': 'http://example.test/health' } : {}) };
+      ...(target === 'service' ? { 'service.name': 'service', 'service.port': '8080', 'service.address': 'http://example.test/health' } : {}) };
     function checkVariables(value) {
       return value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => {
         if (!Object.hasOwn(sampleValues, key)) throw new InputError('無效的 HTTP 模板變數 ' + key + '。');
@@ -279,6 +279,9 @@ export function templateSettings(config, input, old) {
     settings.http = { method, url, headers, body };
   }
   const output = templateOutputSettings(input, mode);
+  if (target === 'host' && requiresServicePort(settings)) {
+    throw new InputError('服務 Port 變數只能用於服務模板。');
+  }
   if (requiresPm2({ ...settings, ...output })) {
     if (target !== 'service' || (settings.serviceCheck && settings.serviceCheck !== 'pm2')) {
       throw new InputError('使用 PM2 變數時，請選擇 SSH / PM2 服務。');
@@ -402,6 +405,9 @@ export async function saveEntity(store, user, kind, input, id) {
         break;
       case 'services': {
         record.hostId = choice(input.hostId, config.hosts.map(host => host.id), '所在主機');
+        if (input.port != null && input.port !== '') {
+          record.port = number(input.port, 1, 65535, '服務 Port（1～65535）');
+        }
         record.check = choice(input.check, ['systemd', 'pm2', 'http', 'custom'], '服務檢查方式');
         record.address = string(input.address, '服務檢查目標', 2048, record.check !== 'custom');
         if (record.check === 'systemd' && !/^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/.test(record.address)) {
@@ -453,7 +459,10 @@ export async function saveEntity(store, user, kind, input, id) {
         if (record.http) {
           const { method, url, headers, body } = record.http;
           record.http = { method, url };
-          if (headers || body) record.http.payload = store.encrypt(JSON.stringify({ headers, body }));
+          if (headers || body) {
+            if (requiresServicePort({ mode: 'http', http: { headers, body } })) record.http.requiresPort = true;
+            record.http.payload = store.encrypt(JSON.stringify({ headers, body }));
+          }
         }
         break;
       }
@@ -592,6 +601,14 @@ function runTargets(config, user, input) {
 // 在測試或派送前列出不適用的服務，避免只執行部分目標。
 export function serviceTemplateIssue(template, candidates) {
   if (template.target !== 'service') return;
+  const name = template.name ? '「' + template.name + '」' : '此模板';
+  if (requiresServicePort(template)) {
+    const missing = candidates.filter(({ record }) => !Number.isInteger(record.port) || record.port < 1 || record.port > 65535);
+    if (missing.length) {
+      const names = missing.map(({ record, host }) => record.name + '（' + host.name + '）').join('、');
+      return new InputError(name + '需要服務 Port。請先設定以下服務的 Port（1～65535）再執行：' + names + '。');
+    }
+  }
   const labels = { pm2: 'SSH / PM2', systemd: 'SSH / systemd', http: 'HTTP', custom: '自訂命令模板' };
   const invalid = candidates.filter(({ record }) => {
     if (templateMode(template) === 'service') return !['systemd', 'pm2', 'http'].includes(record.check);
@@ -601,7 +618,6 @@ export function serviceTemplateIssue(template, candidates) {
   if (!invalid.length) return;
   const names = invalid.map(({ record, host }) => record.name + '（' + host.name + '）').join('、');
   const requirement = template.serviceCheck ? '僅適用於 ' + labels[template.serviceCheck] + ' 服務' : '需設定內建健康檢查方式';
-  const name = template.name ? '「' + template.name + '」' : '此模板';
   return new InputError(name + requirement + '。請確認以下服務的檢查方式與目標設定：' + names + '。');
 }
 
