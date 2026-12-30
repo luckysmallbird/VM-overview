@@ -378,10 +378,18 @@ export async function saveEntity(store, user, kind, input, id) {
         break;
       case 'services': {
         record.hostId = choice(input.hostId, config.hosts.map(host => host.id), '所在主機');
-        record.check = choice(input.check, ['systemd', 'http', 'custom'], '服務檢查方式');
+        record.check = choice(input.check, ['systemd', 'pm2', 'http', 'custom'], '服務檢查方式');
         record.address = string(input.address, '服務檢查目標', 2048, record.check !== 'custom');
         if (record.check === 'systemd' && !/^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/.test(record.address)) {
           throw new InputError('systemd 單元名稱不正確。');
+        }
+        if (record.check === 'pm2') {
+          const home = string(input.pm2Home, 'PM2_HOME', 2048, false);
+          if (/[\x00-\x1f\x7f]/.test(record.address)) throw new InputError('PM2 程序名稱不可包含控制字元。');
+          if (home && (!home.startsWith('/') || /[\x00-\x1f\x7f]/.test(home))) {
+            throw new InputError('PM2_HOME 請填寫有效的絕對路徑。');
+          }
+          if (home) record.pm2Home = home;
         }
         if (record.check === 'http') {
           let url;
@@ -571,7 +579,7 @@ function templateIssue(template, target, candidates, user) {
   if (template.elevated && candidates.some(({ host }) => !hasElevation(host))) {
     return new InputError('部分目標主機尚未開啟提權。', 403);
   }
-  if (templateMode(template) === 'service' && candidates.some(({ record }) => !['systemd', 'http'].includes(record.check))) {
+  if (templateMode(template) === 'service' && candidates.some(({ record }) => !['systemd', 'pm2', 'http'].includes(record.check))) {
     return new InputError('部分服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
   }
 }

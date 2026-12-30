@@ -380,8 +380,9 @@ function inventory(main, key, id) {
       '<dt>主機位址</dt><dd>' + hostAddress(host) + '</dd><dt>環境</dt><dd>' + envBadge(host.env) + '</dd>' +
       (target === 'host' ? '<dt>部署的服務</dt><dd class="pills">' +
         (services.map(service => anchor(path('services', service.id), service.name, 'pill')).join('') || '—') + '</dd>'
-      : (record.check ? '<dt>檢查方式</dt><dd>' + html({ http: 'HTTP', systemd: 'SSH / systemd', custom: '自訂命令模板' }[record.check]) +
-          '</dd><dt>檢查目標</dt><dd>' + html(record.address) + '</dd>' : '')) + '</dl>';
+      : (record.check ? '<dt>檢查方式</dt><dd>' + html({ http: 'HTTP', systemd: 'SSH / systemd', pm2: 'SSH / PM2', custom: '自訂命令模板' }[record.check]) +
+          '</dd><dt>檢查目標</dt><dd>' + html(record.address) + '</dd>' +
+          (record.pm2Home ? '<dt>PM2_HOME</dt><dd>' + html(record.pm2Home) + '</dd>' : '') : '')) + '</dl>';
     main.innerHTML = pageTitle(record.name, targets[target] + '明細', target === 'host' ? host : null) + panel(details +
       actionRow(action(path(key), '回到清單') + (admin() ? action(path('manage', key, id), '編輯設定') : '')));
     runForm(main, target, record);
@@ -776,11 +777,24 @@ function configureServiceEditor(form) {
   const address = form.elements.address;
   const label = address.closest('label').querySelector('span');
   const help = form.querySelector('#service-check-help');
+  const pm2Settings = form.querySelector('[data-pm2]');
   address.setAttribute('aria-describedby', help.id);
   // 切換服務檢查方式的輸入格式與說明。
   function update() {
     const http = method.value === 'http';
     const custom = method.value === 'custom';
+    const pm2 = method.value === 'pm2';
+    pm2Settings.hidden = !pm2;
+    form.elements.pm2Home.disabled = !pm2;
+    if (pm2) pm2Settings.open = Boolean(form.elements.pm2Home.value);
+    if (pm2) {
+      label.textContent = 'PM2 程序名稱';
+      address.placeholder = 'api-server';
+      address.type = 'text';
+      address.required = true;
+      help.textContent = '填入 pm2 list 的 name 欄位。從「服務」頁面執行「服務健康檢查」時，會以 SSH 登入帳號查詢。同名實例須全部 online 才算健康。';
+      return;
+    }
     label.textContent = http ? 'HTTP(S) 健康檢查網址' : custom ? '服務目標（選填）' : 'systemd 單元名稱';
     address.placeholder = http ? 'http://web.internal:8080/health' : custom ? 'my-container' : 'nginx.service';
     address.type = http ? 'url' : 'text';

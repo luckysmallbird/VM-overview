@@ -412,7 +412,7 @@ function templateEditor(config, item, target) {
     '<p class="full muted">由網站伺服器直接發送 HTTP 請求。回應內容可使用下方的文字或 JSON 解析。</p>' +
     '<details class="full"><summary>可用的 HTTP 變數</summary><p class="muted"><code>{{host.address}}</code> 主機位址、<code>{{host.name}}</code> 主機名稱、<code>{{host.env}}</code> 環境' +
     (target === 'service' ? '、<code>{{service.name}}</code> 服務名稱、<code>{{service.address}}</code> 服務的檢查目標' : '') + '。可用於網址、Header 及 Body。</p></details></fieldset>' +
-    '<div class="full" data-template-mode="service"><p>依個別服務的設定執行 systemctl is-active 或 HTTP 健康檢查。</p>' +
+    '<div class="full" data-template-mode="service"><p>依各服務的設定查詢 systemd、PM2 程序狀態或 HTTP 健康檢查網址。</p>' +
     '<a href="#/manage/services" class="btn btn-outline-secondary">開啟服務設定</a></div></section>' +
     '<section class="full settings-section" data-template-output><div class="tool-row"><h2 class="panel-title">輸出欄位</h2>' +
     '<button type="button" class="btn btn-outline-secondary" data-add-field>新增輸出欄位</button></div>' +
@@ -500,8 +500,12 @@ export function editorFields(config, kind, item, target) {
     }
     case 'services':
       return main + targetPicker(config, 'host', 'hostId', '所在主機', [item.hostId]) +
-        select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['http', 'HTTP 健康檢查'], ['custom', '自訂命令模板']], item.check ?? 'systemd') +
-        input('address', '檢查目標', item.address) + '<p class="full muted" id="service-check-help"></p>';
+        select('check', '檢查方式', [['systemd', 'SSH / systemd'], ['pm2', 'SSH / PM2'],
+          ['http', 'HTTP 健康檢查'], ['custom', '自訂命令模板']], item.check ?? 'systemd') +
+        input('address', '檢查目標', item.address) + '<p class="full muted" id="service-check-help"></p>' +
+        '<details class="full settings-section" data-pm2 hidden><summary>PM2 進階設定</summary>' +
+        '<div class="settings-body">' + input('pm2Home', 'PM2_HOME（選填）', item.pm2Home, 'text', false) +
+        '<p class="muted">留空會使用 SSH 登入帳號的 PM2 設定。自訂時請填絕對路徑，例如 /home/node/.pm2。</p></div></details>';
     case 'credentials':
       return main + select('kind', '類型', Object.entries(credentialKinds), item.kind ?? 'password') +
         '<div class="field full" data-secret="password">' + input('secret', item.id ? '新密碼（留空保留）' : '密碼', '', 'password', !item.id) + '</div>' +

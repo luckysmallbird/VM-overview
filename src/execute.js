@@ -521,6 +521,60 @@ async function runHttp(store, candidate, template, signal) {
   return { stdout: redact(text, secrets), httpStatus: response.status };
 }
 
+// 在遠端確認 PM2 已啟動，再擷取指定程序的實例數，避免傳回環境變數。
+const pm2Probe = String.raw`
+const path = require('path');
+const home = process.env.PM2_HOME || path.join(require('os').homedir(), '.pm2');
+const socket = require('net').connect(path.join(home, 'rpc.sock'));
+socket.once('error', () => process.exit(21));
+socket.once('connect', () => {
+  socket.destroy();
+  require('child_process').execFile('pm2', ['jlist'], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+    if (error) process.exit(error.code === 'ENOENT' ? 20 : 22);
+    let processes;
+    try {
+      processes = JSON.parse(stdout);
+    } catch (error) {
+      // 部分 PM2 版本會在 JSON 前面印出提示。
+      const start = stdout.lastIndexOf('\n[');
+      if (start < 0) process.exit(23);
+      try { processes = JSON.parse(stdout.slice(start)); }
+      catch (error) { process.exit(23); }
+    }
+    if (!Array.isArray(processes)) process.exit(23);
+    const matches = processes.filter(item => item && item.name === process.argv[1]);
+    const online = matches.filter(item => item.pm2_env && item.pm2_env.status === 'online').length;
+    console.log('VM_PM2 ' + online + '/' + matches.length);
+  });
+});`;
+
+// 以登入帳號的 Bash 環境查詢 PM2，名稱與路徑只作為資料傳入。
+async function checkPm2(store, config, host, record, signal) {
+  const script = [
+    'command -v pm2 >/dev/null || exit 20',
+    'command -v node >/dev/null || exit 24',
+    record.pm2Home ? 'export PM2_HOME=' + shellQuote(record.pm2Home) : '',
+    'node -e ' + shellQuote(pm2Probe) + ' -- ' + shellQuote(record.address),
+  ].join('\n');
+  const output = await runSsh(store, config, host, 'bash -lc ' + shellQuote(script), false, signal);
+  const errors = {
+    20: '找不到 PM2，請確認 SSH 登入帳號的 Bash 登入環境可以執行 pm2。',
+    21: '無法連到 PM2，請確認服務已啟動，並檢查 SSH 帳號與 PM2_HOME。',
+    22: 'PM2 查詢失敗，請確認登入帳號能執行 pm2 jlist。',
+    23: '無法解析 PM2 程序清單，請確認 pm2 jlist 能輸出 JSON。',
+    24: '找不到 Node.js，請確認 Bash 登入環境可以執行 node。',
+  };
+  if (output.exitCode !== 0) {
+    throw new ExecutionError('command', errors[output.exitCode] || 'PM2 檢查失敗，請確認主機可執行 Bash。');
+  }
+  const counts = output.stdout.match(/^VM_PM2 (\d+)\/(\d+)$/m);
+  if (!counts) throw new ExecutionError('command', '未取得 PM2 程序狀態。');
+  const online = Number(counts[1]);
+  const total = Number(counts[2]);
+  if (!total) return { status: 'unhealthy', value: '找不到指定的 PM2 程序，請確認名稱、SSH 帳號與 PM2_HOME。' };
+  return { status: online === total ? 'success' : 'unhealthy', value: online + '/' + total + ' 個實例在線' };
+}
+
 // 執行單一主機命令或服務檢查，回傳整理後的狀態與結果。
 export async function execute(store, config, candidate, template) {
   const controller = new AbortController();
@@ -529,12 +583,15 @@ export async function execute(store, config, candidate, template) {
   const mode = templateMode(template);
   let output = {};
   try {
-    if (mode === 'service' && !['systemd', 'http'].includes(record.check)) {
+    if (mode === 'service' && !['systemd', 'pm2', 'http'].includes(record.check)) {
       throw new ExecutionError('configuration', '此服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
     }
     if (mode === 'http') {
       output = await runHttp(store, candidate, template, controller.signal);
       return { ...output, ...await evaluateOutput(output, template, mode) };
+    }
+    if (mode === 'service' && record.check === 'pm2') {
+      return await checkPm2(store, config, host, record, controller.signal);
     }
     if (mode === 'service' && record.check === 'http') {
       let response;
