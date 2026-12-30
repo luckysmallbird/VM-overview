@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
 import { canAccessTarget, deleteEntity, hasElevation, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
-  templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
+  serviceTemplateIssue, templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
+import { targetVariables } from '../public/template-variables.js';
 import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh } from './execute.js';
 
 const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
@@ -142,6 +143,15 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     res.json(template.http ? { ...template, http: httpSettings(store, template) } : template);
   });
 
+  // 測試和預覽只接受設定檔中的目標，避免使用過期或自行填入的變數值。
+  function testCandidate(config, target, id) {
+    if (!['host', 'service'].includes(target)) throw new InputError('請選擇有效的目標類型。');
+    const record = config[target === 'host' ? 'hosts' : 'services'].find(item => item.id === id);
+    const host = record && hostFor(config, target, record);
+    if (!host) throw new InputError('請選擇有效的測試目標。');
+    return { record, host };
+  }
+
   // 用貼上的文字和模擬狀態碼預覽多欄位解析及成功判定。
   app.post('/api/templates/preview', async (req, res) => {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
@@ -154,7 +164,9 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     }
     const settings = templateOutputSettings(req.body, mode);
     const output = mode === 'http' ? { stdout, httpStatus } : { stdout, stderr, exitCode };
-    res.json(await evaluateOutput(output, settings, mode));
+    const { target, id } = req.body;
+    const values = id ? targetVariables(testCandidate(await store.configuration(), target, id), target) : {};
+    res.json(await evaluateOutput(output, settings, mode, values));
   });
 
   // 管理員可手動對單一目標測試尚未儲存或發布的模板。
@@ -162,14 +174,15 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     if (req.account.role !== 'admin') throw new InputError('權限不足。', 403);
     const config = await store.configuration();
     const template = templateSettings(config, req.body?.template);
-    const record = config[template.target === 'host' ? 'hosts' : 'services'].find(item => item.id === req.body?.id);
-    const host = record && hostFor(config, template.target, record);
-    if (!host) throw new InputError('請選擇有效的測試目標。');
+    const candidate = testCandidate(config, template.target, req.body?.id);
+    const { host } = candidate;
+    const issue = serviceTemplateIssue(template, [candidate]);
+    if (issue) throw issue;
     if (template.envs.length && !template.envs.includes(host.env)) throw new InputError('測試目標不在模板開放的環境。');
     if (template.elevated && !hasElevation(host)) throw new InputError('測試主機尚未啟用提權。');
     if (activeTests >= batchLimit) throw new InputError('模板測試正在執行，請稍後再試。', 429);
     activeTests += 1;
-    try { res.json(await executor(store, config, { record, host }, template)); }
+    try { res.json(await executor(store, config, candidate, template)); }
     finally { activeTests -= 1; }
   });
 
@@ -234,7 +247,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
 
   // 依現有授權篩選結果，並只向有權查看的使用者提供提權輸出。
   function visibleRun(run, user, config) {
-    const { submittedById, results: recorded, ...summary } = run;
+    const { submittedById, results: recorded, groupName, suiteName, commands, ...summary } = run;
     const admin = user.role === 'admin';
     const mayReadElevated = admin || (user.role === 'dev' && user.elevated && submittedById === user.id);
     const results = recorded.flatMap(result => {
@@ -259,14 +272,27 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     for (const result of results) {
       if (Object.hasOwn(counts, result.status)) counts[result.status] += 1;
     }
-    return { ...summary, results, resultsCount: results.length, counts };
+    // 舊紀錄只有已執行的步驟，取最完整的一筆，保留當時的命令順序。
+    const steps = results.reduce((longest, result) => result.steps.length > longest.length ? result.steps : longest, []);
+    const visibleCommands = commands
+      ? commands.map(command => command.elevated && !mayReadElevated ? '提權結果' : command.name)
+      : steps.map(step => step.name);
+    const complete = results.length === recorded.length;
+    const showSuite = complete && !commands?.some(command => command.elevated && !mayReadElevated);
+    return { ...summary, results, resultsCount: results.length, counts, commandNames: visibleCommands,
+      groupName: complete ? groupName : undefined, suiteName: showSuite ? suiteName : undefined,
+      legacy: !commands };
   }
 
   // 列出使用者有權查看的執行紀錄摘要。
   app.get('/api/runs', async (req, res) => {
     const config = await store.configuration();
     const runs = config.runs.slice().reverse().map(run => visibleRun(run, req.account, config)).filter(Boolean);
-    res.json(runs.map(({ results, ...summary }) => summary));
+    // 清單只需要已授權的名稱及位址，原始輸出留在明細頁。
+    res.json(runs.map(({ results, ...summary }) => ({
+      ...summary,
+      members: results.map(({ name, hostName, hostAddress, rootEnabled }) => ({ name, hostName, hostAddress, rootEnabled })),
+    })));
   });
 
   // 讀取單次執行的授權結果與明細。
@@ -346,6 +372,9 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const run = {
       id: randomUUID(), target: selected.target, submittedBy: req.account.username, submittedById: req.account.id, status: 'queued',
       createdAt: new Date().toISOString(),
+      // 保存提交時的名稱和順序，避免日後修改設定影響歷史紀錄。
+      groupName: selected.group?.name, suiteName: selected.suite?.name,
+      commands: selected.templates.map(({ name, elevated }) => ({ name, elevated })),
       results: selected.candidates.map(({ record, host }) => ({
         targetId: record.id, name: record.name, hostId: host.id, hostName: host.name, hostAddress: host.host,
         env: host.env, status: 'queued', steps: [],

@@ -1,3 +1,5 @@
+import { variables } from './template-variables.js';
+
 const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 // 以自然順序比較名稱，讓 mi2 排在 mi10 前面。
 export const compareNames = new Intl.Collator('zh-Hant', { numeric: true, sensitivity: 'base' }).compare;
@@ -369,18 +371,38 @@ function sshConnectionTest(fingerprint) {
     '<button class="btn btn-primary" type="button" data-confirm-fingerprint>確認指紋並測試登入</button></div></section>';
 }
 
+// 使用相同的目標資料，依輸入位置插入 Shell 或篩選語法。
+function variablePicker(target, field) {
+  const shell = field === 'command';
+  const choices = variables.filter(item => target === 'service' || item.key.startsWith('host.'));
+  const entries = choices.map(item => {
+    const token = shell ? '"$' + item.shell + '"' : '{{' + item.key + '}}';
+    return [token, item.label + '  ' + token];
+  });
+  return '<select class="form-select" aria-label="插入變數" data-insert-variable="' + field + '">' +
+    option('', '插入變數', '') + options(entries) + '</select>';
+}
+
 // 產生一個可組合關鍵字、行數與解析方式的輸出欄位。
-function outputField(field = {}) {
+function outputField(target, field = {}) {
   const line = field.line ?? 0;
   const lineMode = line === 0 ? 'all' : line === 1 ? 'first' : line === -1 ? 'last' : 'specific';
   return '<fieldset class="settings-section form-grid" data-output-field><div class="full tool-row">' +
     '<strong>輸出欄位</strong><button class="btn btn-outline-secondary" type="button" data-remove-field>移除</button></div>' +
     input('ruleName', '顯示名稱', field.name) +
     select('ruleSource', '資料來源', [['stdout', 'stdout / HTTP Body'], ['stderr', 'stderr'], ['exitCode', 'Exit Code'], ['httpStatus', 'HTTP 狀態碼']], field.source ?? 'stdout') +
-    input('ruleFilter', '只保留包含此文字的行（選填）', field.filter, 'text', false) +
+    '<div class="field">' + input('ruleFilter', '只保留包含此文字的行（選填）', field.filter, 'text', false) +
+    variablePicker(target, 'ruleFilter') + checkbox('ruleFilterVariables', '代入目標變數', field.filterVariables) + '</div>' +
     select('ruleLineMode', '擷取行數', [['all', '全部'], ['first', '第一行'], ['last', '最後一行'], ['specific', '指定行數']], lineMode) +
     '<div data-rule-line>' + input('ruleLine', '行數（負數從最後往前算）', line || 1, 'number') + '</div>' +
-    select('ruleParser', '取值方式', [['text', '文字'], ['split', '以分隔符號取欄位'], ['json', 'JSON 欄位'], ['key', '鍵值（KEY=value）'], ['regex', '正規表示式']], field.parser ?? 'text') +
+    select('ruleParser', '取值方式', [['text', '文字'], ['split', '以分隔符號取欄位'], ['json', 'JSON 欄位'], ['jsonMatch', 'JSON 陣列篩選'], ['key', '鍵值（KEY=value）'], ['regex', '正規表示式']], field.parser ?? 'text') +
+    '<div class="full form-grid" data-rule-match>' +
+    input('ruleArrayPath', '陣列路徑（最外層是陣列可留空）', field.arrayPath, 'text', false) +
+    input('ruleMatchPath', '比對欄位（例如 name）', field.matchPath) +
+    '<div class="field">' + input('ruleMatchValue', '等於（文字或變數）', field.matchValue) +
+    variablePicker(target, 'ruleMatchValue') + '</div>' +
+    '<p class="full muted">逐筆精確比對，保留所有符合的項目。' +
+    (target === 'service' ? '例如 pm2 jlist 可用 name 等於 {{service.pm2Name}}，再取 pm2_env.status。' : '') + '</p></div>' +
     '<div class="full form-grid" data-rule-split>' + select('ruleSeparator', '分隔符號', [['whitespace', '空白（連續空白合併）'], ['comma', '逗號'], ['tab', 'Tab'], ['custom', '自訂']], field.separator ?? 'whitespace') +
     '<div data-rule-delimiter>' + input('ruleDelimiter', '自訂分隔符號', field.delimiter) + '</div>' + input('ruleColumn', '第幾個欄位（從 1 開始）', field.column ?? 1, 'number') + '</div>' +
     '<div class="full" data-rule-selector>' + input('ruleSelector', '取值設定', field.selector, 'text', false) + '<small class="muted" data-selector-help></small></div></fieldset>';
@@ -395,6 +417,10 @@ function templateEditor(config, item, target) {
   if (target === 'service') modes.push(['service', '內建服務健康檢查']);
   return '<section class="full settings-section form-grid"><h2 class="panel-title full">執行方式</h2>' +
     input('name', '模板名稱', item.name) + select('mode', '執行類型', modes, mode) +
+    (target === 'service' ? '<div class="full field" data-service-check>' +
+      select('serviceCheck', '適用服務類型', [['all', '所有服務'], ['pm2', 'SSH / PM2'], ['systemd', 'SSH / systemd'],
+        ['http', 'HTTP'], ['custom', '自訂命令模板']], item.serviceCheck ?? 'all') +
+      '<small>使用 PM2 變數時會自動限用 SSH / PM2 服務。群組內每個服務都必須符合。</small></div>' : '') +
     '<fieldset class="full form-grid" data-template-mode="ssh">' +
     select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['bash-login', 'Bash 登入環境（bash -lc）'],
       ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
@@ -402,8 +428,10 @@ function templateEditor(config, item, target) {
     '<p class="full muted">依各主機的提權設定執行。使用 su root 時，標準輸出和錯誤訊息會合併在 stdout。</p>' +
     '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
     '<p class="full muted">在目標主機上執行，可直接貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</p>' +
-    '<details class="full"><summary>可用的 Shell 變數</summary><p class="muted">請以雙引號包住變數，例如 <code>"$VM_HOST"</code>。<br><code>$VM_HOST</code> 主機位址、<code>$VM_HOST_NAME</code> 主機名稱、<code>$VM_ENV</code> 環境' +
-    (target === 'service' ? '、<code>$VM_SERVICE_NAME</code> 服務名稱、<code>$VM_SERVICE_ADDRESS</code> 服務的檢查目標' : '') + '。</p></details></fieldset>' +
+    '<div class="full field">' + variablePicker(target, 'command') +
+    '<small>選擇變數即可插入游標位置。群查時每個目標會帶入自己的值。</small>' +
+    (target === 'service' ? '<small>例如 <code>pm2 status "$VM_PM2_NAME"</code>。若服務有設定 PM2_HOME，PM2 模板會自動套用。建議選擇 Bash 登入環境。</small>' : '') +
+    '</div></fieldset>' +
     '<fieldset class="full form-grid" data-template-mode="http">' +
     select('method', 'HTTP 方法', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(method => [method, method]), item.http?.method ?? 'GET') +
     input('url', 'HTTP(S) 網址', item.http?.url || (target === 'service' ? '{{service.address}}' : '')) +
@@ -417,16 +445,17 @@ function templateEditor(config, item, target) {
     '<section class="full settings-section" data-template-output><div class="tool-row"><h2 class="panel-title">輸出欄位</h2>' +
     '<button type="button" class="btn btn-outline-secondary" data-add-field>新增輸出欄位</button></div>' +
     '<p class="muted settings-body">每個欄位可以先篩選文字及行數，再擷取所需資料。未設定欄位時會顯示完整文字。</p>' +
-    '<div class="output-fields" data-output-fields>' + fields.map(outputField).join('') + '</div><template data-output-field-template>' + outputField() + '</template><datalist id="json-paths"></datalist></section>' +
+    '<div class="output-fields" data-output-fields>' + fields.map(field => outputField(target, field)).join('') + '</div><template data-output-field-template>' + outputField(target) + '</template><datalist id="json-paths"></datalist></section>' +
     '<section class="full settings-section form-grid" data-template-condition><h2 class="panel-title full">成功判定</h2>' +
     select('conditionType', '判定方式', [['default', '預設（Exit Code 0 / HTTP 2xx）'], ['exitCode', '指定 Exit Code'], ['httpStatus', '指定 HTTP 狀態碼'], ['contains', '回傳文字包含'], ['fieldEquals', '輸出欄位等於'], ['fieldContains', '輸出欄位包含']], condition.type) +
     '<div data-condition-field>' + select('conditionField', '比較欄位', fields.map(field => [field.name, field.name]), condition.field) + '</div>' +
     '<div data-condition-expected>' + input('conditionExpected', '預期值', condition.expected, 'text', false) + '</div>' +
     '<p class="full muted">文字及欄位判定也要求命令正常退出或 HTTP 2xx。</p></section>' +
     '<section class="full settings-section"><h2 class="panel-title">測試與預覽</h2><div class="form-grid settings-body">' +
-    targetPicker(config, target, 'testTarget', '實際測試目標') +
+    targetPicker(config, target, 'testTarget', '測試與預覽目標') +
+    '<div class="full muted output-value" data-target-values></div>' +
     '<div class="actions"><button type="button" class="btn btn-outline-secondary" data-test-template>執行測試</button></div>' +
-    '<p class="full muted" data-template-test-message role="status">可先貼上範例輸出預覽，或選擇一個目標實際執行尚未儲存的模板。</p>' +
+    '<p class="full muted" data-template-test-message role="status">使用變數時請先選擇目標。切換目標會用相同的範例重新解析，只有按下「執行測試」才會連線。</p>' +
     '<div class="full" data-template-test-result></div><div class="full template-preview" data-template-sample>' +
     '<div><h3 class="panel-title">原始輸出</h3><label class="field settings-body"><span data-sample-label>stdout</span><textarea name="sample" class="form-control code-input" rows="8" spellcheck="false" placeholder="在此貼上範例輸出"></textarea></label>' +
     '<div data-sample-ssh>' + textarea('sampleStderr', 'stderr（選填）') + input('sampleExitCode', 'Exit Code', 0, 'number', false) + '</div>' +

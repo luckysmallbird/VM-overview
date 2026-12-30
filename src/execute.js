@@ -2,6 +2,7 @@ import { Client } from 'ssh2';
 import { createHash, randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { httpSettings, templateMode } from './config.js';
+import { targetVariables, variables } from '../public/template-variables.js';
 
 const outputLimit = 64 * 1024;
 
@@ -384,25 +385,51 @@ export async function parseOutput(source, parser, selector) {
     return line.slice(selector.length + 1);
   }
   try {
-    let value = JSON.parse(source);
-    for (const key of selector ? selector.split('.') : []) {
-      if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key)) throw new Error();
-      value = value[key];
-    }
+    const value = jsonValue(JSON.parse(source), selector);
+    if (value === undefined) throw new Error();
     return value;
   } catch {
     throw new ExecutionError('parse', 'JSON 格式不符或找不到指定欄位。');
   }
 }
 
+// 只讀取 JSON 本身的欄位，支援巢狀物件和陣列索引。
+function jsonValue(value, path) {
+  for (const key of path ? path.split('.') : []) {
+    if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key)) return undefined;
+    value = value[key];
+  }
+  return value;
+}
+
+// 逐筆比對陣列，保留所有符合的項目及原始順序。
+function matchJson(source, field, values) {
+  let data;
+  try { data = JSON.parse(source); }
+  catch { throw new ExecutionError('parse', '請確認輸出是完整的 JSON。'); }
+  const rows = jsonValue(data, field.arrayPath);
+  if (!Array.isArray(rows)) throw new ExecutionError('parse', '請指定 JSON 陣列所在的路徑。');
+  const expected = substitute(field.matchValue, values);
+  const matches = rows.filter(row => {
+    const value = jsonValue(row, field.matchPath);
+    return value !== undefined && typeof value !== 'object' && String(value) === expected;
+  });
+  if (!matches.length) throw new ExecutionError('parse', '找不到符合「' + field.matchPath + '」的項目。');
+  const result = matches.map(row => jsonValue(row, field.selector));
+  if (result.includes(undefined)) throw new ExecutionError('parse', '部分符合的項目缺少欄位「' + field.selector + '」。');
+  return result;
+}
+
 // 先篩選文字與行數，再套用指定的欄位解析方式。
-async function extractField(output, field) {
+async function extractField(output, field, values) {
   const raw = output[field.source];
   if (raw === undefined) throw new ExecutionError('parse', '此輸出來源沒有資料。');
   let source = String(raw);
-  if (field.filter || field.line) {
+  const filter = field.filterVariables ? substitute(field.filter, values) : field.filter;
+  if (field.filter && !filter) throw new ExecutionError('parse', '篩選變數的值為空，請確認目標設定。');
+  if (filter || field.line) {
     let lines = source.replace(/(?:\r?\n)+$/, '').split(/\r?\n/);
-    if (field.filter) lines = lines.filter(line => line.includes(field.filter));
+    if (filter) lines = lines.filter(line => line.includes(filter));
     if (!lines.length) throw new ExecutionError('parse', '找不到符合關鍵字的行。');
     if (field.line) {
       const index = field.line > 0 ? field.line - 1 : lines.length + field.line;
@@ -411,6 +438,7 @@ async function extractField(output, field) {
     }
     source = lines.join('\n');
   }
+  if (field.parser === 'jsonMatch') return matchJson(source, field, values);
   if (field.parser === 'split') {
     const separator = { whitespace: /\s+/, comma: ',', tab: '\t', custom: field.delimiter }[field.separator];
     const parts = field.separator === 'whitespace' ? source.trim().split(separator) : source.split(separator);
@@ -421,10 +449,10 @@ async function extractField(output, field) {
 }
 
 // 解析各個顯示欄位，保留個別失敗原因並套用成功判定。
-export async function evaluateOutput(output, { fields = [], condition = { type: 'default' } }, mode) {
+export async function evaluateOutput(output, { fields = [], condition = { type: 'default' } }, mode, variables = {}) {
   const values = [];
   for (const field of fields) {
-    try { values.push({ name: field.name, value: await extractField(output, field) }); }
+    try { values.push({ name: field.name, value: await extractField(output, field, variables) }); }
     catch (error) { values.push({ name: field.name, error: error instanceof ExecutionError ? error.message : '無法解析欄位。' }); }
   }
   const defaultSuccess = mode === 'http' ? output.httpStatus >= 200 && output.httpStatus < 300 : output.exitCode === 0;
@@ -448,29 +476,22 @@ export async function evaluateOutput(output, { fields = [], condition = { type: 
   return { ...result, status: 'success' };
 }
 
-// 取得主機及服務的模板變數，服務欄位僅在服務目標提供。
-function targetVariables(candidate, target) {
-  const { host, record } = candidate;
-  return { 'host.address': host.host, 'host.name': host.name, 'host.env': host.env,
-    ...(target === 'service' ? { 'service.name': record.name, 'service.address': record.address } : {}) };
-}
-
 // 將目標資料傳入腳本，只有 Bash 登入環境會主動載入登入設定。
 function shellCommand(candidate, template) {
-  const variables = targetVariables(candidate, template.target);
-  const names = { 'host.address': 'VM_HOST', 'host.name': 'VM_HOST_NAME', 'host.env': 'VM_ENV',
-    'service.name': 'VM_SERVICE_NAME', 'service.address': 'VM_SERVICE_ADDRESS' };
-  const exports = Object.entries(variables).map(([key, value]) => 'export ' + names[key] + '=' + shellQuote(String(value ?? ''))).join('\n');
-  const script = exports + '\n' + template.command;
+  const values = targetVariables(candidate, template.target);
+  const exports = variables.filter(item => Object.hasOwn(values, item.key))
+    .map(item => 'export ' + item.shell + '=' + shellQuote(String(values[item.key] ?? '')));
+  if (template.serviceCheck === 'pm2' && values['service.pm2Home']) exports.push('export PM2_HOME="$VM_PM2_HOME"');
+  const script = [...exports, template.command].join('\n');
   if (template.shell === 'login') return script;
   const shells = { sh: 'sh -c', bash: 'bash -c', 'bash-login': 'bash -lc' };
   return (shells[template.shell] ?? shells.sh) + ' ' + shellQuote(script);
 }
 
-// 代入 HTTP 模板變數，缺少的目標資料會回報設定錯誤。
+// 代入 HTTP 或篩選變數，缺少的目標資料會回報設定錯誤。
 function substitute(value, variables) {
   return value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => {
-    if (!Object.hasOwn(variables, key)) throw new ExecutionError('configuration', '無法取得模板變數 ' + key + '。');
+    if (!Object.hasOwn(variables, key)) throw new ExecutionError('configuration', '無法取得變數 ' + key + '，請選擇有此設定的目標。');
     return String(variables[key]);
   });
 }
@@ -588,7 +609,7 @@ export async function execute(store, config, candidate, template) {
     }
     if (mode === 'http') {
       output = await runHttp(store, candidate, template, controller.signal);
-      return { ...output, ...await evaluateOutput(output, template, mode) };
+      return { ...output, ...await evaluateOutput(output, template, mode, targetVariables(candidate, template.target)) };
     }
     if (mode === 'service' && record.check === 'pm2') {
       return await checkPm2(store, config, host, record, controller.signal);
@@ -618,7 +639,7 @@ export async function execute(store, config, candidate, template) {
       if (template.elevated && !host.suCredentialId && output.exitCode !== 0 && /sudo:|incorrect password/i.test(output.stderr)) {
         throw new ExecutionError('privilege', '提權執行失敗。');
       }
-      return { ...output, ...await evaluateOutput(output, template, mode) };
+      return { ...output, ...await evaluateOutput(output, template, mode, targetVariables(candidate, template.target)) };
     }
     if (output.exitCode !== 0) {
       const sudoError = template.elevated && !host.suCredentialId && /sudo:|incorrect password/i.test(output.stderr);

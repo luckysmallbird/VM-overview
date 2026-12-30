@@ -388,7 +388,9 @@ function inventory(main, key, id) {
     runForm(main, target, record);
     return;
   }
-  main.innerHTML = pageTitle(target === 'host' ? '主機清單' : '服務清單', '瀏覽詳細資料，或選擇單一目標及群組執行。') +
+  const add = admin() ? anchor(path('manage', key, 'new'), '新增' + targets[target], 'btn btn-primary') : '';
+  main.innerHTML = '<div class="tool-row">' + pageTitle(targets[target] + '清單') + add + '</div>' +
+    '<p class="page-intro">瀏覽詳細資料，或選擇單一目標及群組執行。</p>' +
     '<section class="panel">' + (target === 'host'
       ? table(['主機', '主機位址', '環境', '服務數'], byName(config.hosts).map(host => [hostLabel(host, path(key, host.id)), hostAddress(host), envBadge(host.env),
         String(config.services.filter(service => service.hostId === host.id).length)]))
@@ -941,7 +943,7 @@ async function renderEditor(main, kind, id, target, back) {
   }
   if (kind === 'services') configureServiceEditor(form);
   if (kind === 'users') configureUserEditor(form);
-  if (kind === 'templates') configureTemplateEditor(form, api);
+  if (kind === 'templates') configureTemplateEditor(form, api, config);
   if (kind === 'credentials') {
     const type = form.elements.kind;
     const keyField = form.querySelector('[data-secret="privateKey"]');
@@ -1251,6 +1253,100 @@ function comparisonTables(run) {
   return panels.join('');
 }
 
+// 群名是展開入口，排序只使用名稱，避免將成員文字算進去。
+function runGroup(id, label, name, contents) {
+  return '<div class="run-group" data-sort-value="' + html(name) + '">' +
+    '<button type="button" aria-expanded="false" aria-controls="' + html(id) + '">' +
+    '<small>' + html(label) + '</small>' + html(name) + '</button>' +
+    '<div class="run-group-panel" id="' + html(id) + '" tabindex="0" hidden>' + contents + '</div></div>';
+}
+
+// 由執行當時的資料組合清單及明細頁的目標與命令。
+function runSelection(run) {
+  const members = run.members || run.results;
+  const type = targets[run.target];
+  const commands = run.commandNames;
+  let target;
+  if (run.groupName) {
+    const headings = run.target === 'service' ? ['服務', '所在主機', '主機位址'] : ['主機', '主機位址'];
+    const rows = members.map(member => resultCells(run.target, member));
+    target = runGroup('targets-' + run.id, type + '群', run.groupName, table(headings, rows, { sortable: false }));
+  } else {
+    const label = run.legacy && members.length > 1 ? type + '群未記錄' : type;
+    target = '<small>' + label + '</small>' + members.map(member => {
+      const cells = resultCells(run.target, member);
+      const name = cells.shift();
+      return '<div class="run-member">' + name + '<small>' + cells.join(' · ') + '</small></div>';
+    }).join('');
+  }
+  let command;
+  if (run.suiteName) {
+    const list = '<ol>' + commands.map(name => '<li>' + html(name) + '</li>').join('') + '</ol>';
+    command = runGroup('commands-' + run.id, '命令群', run.suiteName, list);
+  } else {
+    const label = run.legacy && commands.length > 1 ? '命令群未記錄' : commands.length > 1 ? '執行命令' : '命令模板';
+    command = '<small>' + label + '</small>' + (commands.map(name => '<div>' + html(name) + '</div>').join('') || '未記錄');
+  }
+  return [target, command];
+}
+
+// 將浮層放在群名附近，靠近視窗底部時改往上展開。
+function showRunGroup(group) {
+  const button = group.querySelector('button');
+  const popup = group.querySelector('.run-group-panel');
+  const bounds = button.getBoundingClientRect();
+  const spaceBelow = window.innerHeight - bounds.bottom;
+  const above = spaceBelow < 260 && bounds.top > spaceBelow;
+  popup.style.maxHeight = Math.max(80, Math.min(320, (above ? bounds.top : spaceBelow) - 8)) + 'px';
+  popup.hidden = false;
+  popup.style.top = (above ? bounds.top - popup.offsetHeight : bounds.bottom) + 'px';
+  popup.style.left = Math.max(8, Math.min(bounds.left, document.documentElement.clientWidth - popup.offsetWidth - 8)) + 'px';
+  button.setAttribute('aria-expanded', 'true');
+}
+
+// 滑鼠、鍵盤及觸控共用同一個展開狀態，離開群組或按 Esc 即可收起。
+function bindRunGroups(main) {
+  let active;
+  function close() {
+    if (!active) return;
+    active.querySelector('button').setAttribute('aria-expanded', 'false');
+    active.querySelector('.run-group-panel').hidden = true;
+    active = null;
+  }
+  function open(group) {
+    if (active === group) return;
+    close();
+    active = group;
+    showRunGroup(group);
+  }
+  main.addEventListener('pointerenter', event => {
+    if (event.pointerType === 'mouse' && event.target.matches('.run-group')) open(event.target);
+  }, true);
+  main.addEventListener('pointerleave', event => {
+    if (event.pointerType === 'mouse' && active === event.target && !active.contains(document.activeElement)) close();
+  }, true);
+  main.addEventListener('focusin', event => {
+    if (event.target.matches('.run-group > button:focus-visible')) open(event.target.parentElement);
+  });
+  main.addEventListener('click', event => {
+    const button = event.target.closest('.run-group > button');
+    if (!button) return;
+    if (active === button.parentElement) close();
+    else open(button.parentElement);
+  });
+  main.addEventListener('focusout', event => {
+    if (active?.contains(event.target) && !active.contains(event.relatedTarget)) close();
+  });
+  main.addEventListener('pointerdown', event => { if (active && !active.contains(event.target)) close(); });
+  main.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && active) {
+      if (active.contains(document.activeElement)) active.querySelector('button').focus();
+      close();
+    }
+  });
+  main.addEventListener('scroll', event => { if (active && !active.contains(event.target)) close(); }, true);
+}
+
 // 以目前可查看的目標數量摘要執行結果。
 function runCounts(run) {
   const labels = { success: '成功', attention: '異常', skipped: '未執行', interrupted: '中斷', queued: '等待', running: '執行中' };
@@ -1264,24 +1360,34 @@ function runStatus(run) {
 }
 
 // 顯示執行摘要或明細，並更新尚未完成的結果。
-async function results(main, id) {
+async function results(main, id, previousSelection) {
   if (!id) {
     const data = await api('runs');
-    main.innerHTML = pageTitle('執行結果', '查看已提交的主機與服務檢查。') + '<section class="panel">' +
-      table(['時間', '目標', '提出者', '狀態', '結果摘要'], data.map(run => [
+    main.innerHTML = pageTitle('執行結果', '移到群組名稱上查看內容，選擇時間開啟明細。') + '<section class="panel run-history">' +
+      table(['執行目標', '執行命令', '結果', '執行者', '時間'], data.map(run => [
+        ...runSelection(run), runStatus(run) + '<small>' + html(runCounts(run)) + '</small>', html(run.submittedBy),
         '<time datetime="' + html(run.createdAt) + '">' + anchor(path('runs', run.id), date(run.createdAt)) + '</time>',
-        html(targets[run.target] + ' · ' + run.resultsCount),
-        html(run.submittedBy), runStatus(run), html(runCounts(run)),
-      ]), { descending: true }) + '</section>';
+      ]), { initial: 4, descending: true }) + '</section>';
+    bindRunGroups(main);
     return;
   }
   const run = await api('runs/' + encodeURIComponent(id));
   if (location.hash !== path('runs', id)) return;
+  const [target, command] = runSelection(run);
   run.results = byName(run.results);
-  main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
-    panel(actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
-      (run.message ? '<p>' + html(run.message) + '</p>' : '')) +
-    comparisonTables(run) +
+  // 更新執行進度時保留正在查看的群組，授權或顯示內容變更才重建。
+  const selection = '<div><strong>執行目標</strong>' + target + '</div>' +
+    '<div><strong>執行命令</strong>' + command + '</div>';
+  if (previousSelection === undefined) {
+    main.innerHTML = pageTitle(targets[run.target] + '執行結果', date(run.createdAt) + ' · ' + run.submittedBy) +
+      panel('<div class="run-overview"></div><div data-run-status></div>') + '<div data-run-results></div>';
+    bindRunGroups(main);
+  }
+  if (selection !== previousSelection) main.querySelector('.run-overview').innerHTML = selection;
+  main.querySelector('[data-run-status]').innerHTML =
+    actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
+    (run.message ? '<p>' + html(run.message) + '</p>' : '');
+  main.querySelector('[data-run-results]').innerHTML = comparisonTables(run) +
     run.results.map(result => {
       const cells = resultCells(run.target, result);
       const title = cells.shift();
@@ -1292,7 +1398,7 @@ async function results(main, id) {
     }).join('');
   if (['queued', 'running'].includes(run.status)) {
     refreshTimer = setTimeout(() => {
-      if (location.hash === path('runs', id)) void results(main, id).catch(showError);
+      if (location.hash === path('runs', id)) void results(main, id, selection).catch(showError);
     }, 1500);
   }
 }

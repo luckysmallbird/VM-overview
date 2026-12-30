@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { variables, outputVariableKeys, requiresPm2 } from '../public/template-variables.js';
 import { InputError, hashPassword, hasValidPasswordLength, minPasswordLength, maxPasswordLength } from './store.js';
 
 export const entities = ['hosts', 'services', 'jumps', 'credentials', 'groups', 'templates', 'suites', 'users'];
@@ -174,7 +175,7 @@ export function templateOutputSettings(input, mode) {
     if (!field || typeof field !== 'object' || Array.isArray(field)) throw new InputError('輸出欄位格式不正確。');
     const name = string(field.name, '輸出欄位名稱', 100);
     const source = choice(field.source ?? 'stdout', sources, '「' + name + '」的輸出來源');
-    const parser = choice(field.parser ?? 'text', ['text', 'split', 'json', 'regex', 'key'], '解析方式');
+    const parser = choice(field.parser ?? 'text', ['text', 'split', 'json', 'jsonMatch', 'regex', 'key'], '解析方式');
     const result = { name, source, parser, filter: literal(field.filter, '關鍵字', 250),
       line: number(field.line ?? 0, -10000, 10000, '行數') };
     if (parser === 'split') {
@@ -182,8 +183,14 @@ export function templateOutputSettings(input, mode) {
       result.delimiter = result.separator === 'custom' ? literal(field.delimiter, '自訂分隔符號', 50, true) : '';
       result.column = number(field.column ?? 1, 1, 10000, '欄位位置');
     }
-    if (['json', 'regex', 'key'].includes(parser)) {
-      result.selector = literal(field.selector, '取值設定', 250, parser !== 'json');
+    if (field.filterVariables === true) result.filterVariables = true;
+    if (parser === 'jsonMatch') {
+      result.arrayPath = string(field.arrayPath, 'JSON 陣列路徑', 250, false);
+      result.matchPath = string(field.matchPath, 'JSON 比對欄位', 250);
+      result.matchValue = literal(field.matchValue, 'JSON 比對值', 250, true);
+    }
+    if (['json', 'jsonMatch', 'regex', 'key'].includes(parser)) {
+      result.selector = literal(field.selector, '取值設定', 250, parser === 'regex' || parser === 'key');
       if (parser === 'regex') {
         try { new RegExp(result.selector, 'm'); } catch { throw new InputError('「' + name + '」的正規表示式格式有誤。'); }
       }
@@ -201,6 +208,13 @@ export function templateOutputSettings(input, mode) {
   if (type === 'httpStatus') condition.expected = number(definition.expected, 100, 599, 'HTTP 狀態碼');
   if (['contains', 'fieldEquals', 'fieldContains'].includes(type)) condition.expected = literal(definition.expected, '預期內容', 1000, type !== 'fieldEquals');
   if (['fieldEquals', 'fieldContains'].includes(type)) condition.field = choice(definition.field, fields.map(field => field.name), '判定欄位');
+  // 既有文字篩選預設保留原文，只有啟用變數的規則才會代入。
+  const allowed = variables.filter(item => input.target === 'service' || item.key.startsWith('host.'));
+  for (const field of fields) {
+    for (const key of outputVariableKeys(field)) {
+      if (!allowed.some(item => item.key === key)) throw new InputError('「' + field.name + '」無法使用變數 ' + key + '。');
+    }
+  }
   return { fields, condition };
 }
 
@@ -227,6 +241,9 @@ export function templateSettings(config, input, old) {
   }
   settings.mode = mode;
   if (mode === 'service') return settings;
+  if (target === 'service' && input.serviceCheck && input.serviceCheck !== 'all') {
+    settings.serviceCheck = choice(input.serviceCheck, ['pm2', 'systemd', 'http', 'custom'], '適用服務類型');
+  }
   if (mode === 'ssh') {
     settings.command = literal(input.command, 'Shell Script', 16384, true).replace(/\r\n/g, '\n');
     if (!settings.command.trim()) throw new InputError('請輸入 Shell Script。');
@@ -261,7 +278,14 @@ export function templateSettings(config, input, old) {
     checkVariables(body);
     settings.http = { method, url, headers, body };
   }
-  return { ...settings, ...templateOutputSettings(input, mode) };
+  const output = templateOutputSettings(input, mode);
+  if (requiresPm2({ ...settings, ...output })) {
+    if (target !== 'service' || (settings.serviceCheck && settings.serviceCheck !== 'pm2')) {
+      throw new InputError('使用 PM2 變數時，請選擇 SSH / PM2 服務。');
+    }
+    settings.serviceCheck = 'pm2';
+  }
+  return { ...settings, ...output };
 }
 
 // 驗證 SSH 位址和埠號。
@@ -562,7 +586,23 @@ function runTargets(config, user, input) {
     if (!canAccessTarget(user, target, record, host)) throw new InputError('批次包含未授權的目標，未派送任何檢查。', 403);
     return { record, host };
   });
-  return { target, candidates };
+  return { target, candidates, group };
+}
+
+// 在測試或派送前列出不適用的服務，避免只執行部分目標。
+export function serviceTemplateIssue(template, candidates) {
+  if (template.target !== 'service') return;
+  const labels = { pm2: 'SSH / PM2', systemd: 'SSH / systemd', http: 'HTTP', custom: '自訂命令模板' };
+  const invalid = candidates.filter(({ record }) => {
+    if (templateMode(template) === 'service') return !['systemd', 'pm2', 'http'].includes(record.check);
+    if (!template.serviceCheck) return false;
+    return record.check !== template.serviceCheck || (template.serviceCheck === 'pm2' && !record.address?.trim());
+  });
+  if (!invalid.length) return;
+  const names = invalid.map(({ record, host }) => record.name + '（' + host.name + '）').join('、');
+  const requirement = template.serviceCheck ? '僅適用於 ' + labels[template.serviceCheck] + ' 服務' : '需設定內建健康檢查方式';
+  const name = template.name ? '「' + template.name + '」' : '此模板';
+  return new InputError(name + requirement + '。請確認以下服務的檢查方式與目標設定：' + names + '。');
 }
 
 // 檢查模板的發布、環境及提權條件，供選單與派送共用。
@@ -579,9 +619,7 @@ function templateIssue(template, target, candidates, user) {
   if (template.elevated && candidates.some(({ host }) => !hasElevation(host))) {
     return new InputError('部分目標主機尚未開啟提權。', 403);
   }
-  if (templateMode(template) === 'service' && candidates.some(({ record }) => !['systemd', 'pm2', 'http'].includes(record.check))) {
-    return new InputError('部分服務使用自訂模板，請選擇 SSH Script 或 HTTP Request。');
-  }
+  return serviceTemplateIssue(template, candidates);
 }
 
 // 列出目前目標可執行的命令與命令群。
@@ -606,7 +644,7 @@ export function runOptions(config, user, input) {
 
 // 驗證指定命令能對所有目標執行，有越權就拒絕整批。
 export function resolveRun(config, user, input) {
-  const { target, candidates } = runTargets(config, user, input);
+  const { target, candidates, group } = runTargets(config, user, input);
   const suite = input.suiteId ? find(config.suites, input.suiteId) : null;
   if (input.suiteId && (!suite?.templates.length || suite.target !== target)) throw new InputError('請選擇有模板且符合目標類型的命令群。');
   const templates = (suite?.templates || [input.templateId]).map(id => find(config.templates, id));
@@ -615,5 +653,5 @@ export function resolveRun(config, user, input) {
     const issue = templateIssue(template, target, candidates, user);
     if (issue) throw issue;
   }
-  return { target, candidates, templates };
+  return { target, candidates, templates, group, suite };
 }

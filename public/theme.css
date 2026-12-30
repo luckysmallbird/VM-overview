@@ -165,6 +165,48 @@ summary { cursor: pointer; color: var(--accent); }
 pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .status-success { background: var(--accent-soft); color: var(--accent-ink); }
 .status-attention { background: #faf0e8; color: #754e3e; }
+.run-history > .table-responsive > .table > tbody > tr > td { vertical-align: top; overflow-wrap: anywhere; }
+.run-history > .table-responsive > .table > tbody > tr > td:nth-child(-n+2) { min-width: 11rem; }
+.run-history time { white-space: nowrap; }
+.run-history small, .run-overview small { display: block; color: var(--muted); font-weight: 400; }
+.run-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 16px;
+  margin-bottom: 18px;
+  overflow-wrap: anywhere;
+}
+.run-overview > div { padding: 14px 16px; border-radius: 10px; background: var(--soft); }
+.run-overview strong { display: block; margin-bottom: 6px; }
+.run-member + .run-member { margin-top: 8px; }
+.run-group { display: inline-block; max-width: 100%; }
+.run-group button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font-weight: 650;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.run-group button::after { content: "▾"; margin-inline-start: 6px; color: var(--accent); }
+.run-group button:hover, .run-group button[aria-expanded=true] { text-decoration: underline; text-underline-offset: 4px; }
+.run-group-panel {
+  position: fixed;
+  z-index: 10;
+  width: max-content;
+  max-width: min(32rem, calc(100vw - 16px));
+  overflow: auto;
+  border: 1px solid var(--accent-border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px #31473920;
+  overflow-wrap: anywhere;
+}
+.run-group-panel .table th, .run-group-panel .table td { padding: 9px 13px; }
+.run-group-panel .table th { position: sticky; top: 0; }
+.run-group-panel ol { margin: 0; padding: 12px 20px 12px 40px; }
+.run-group-panel li + li { margin-top: 6px; }
 .steps { display: grid; gap: 10px; margin-top: 12px; }
 .step { border-top: 1px solid var(--bs-border-color); padding-top: 10px; }
 .step-title { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
