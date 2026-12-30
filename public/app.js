@@ -108,15 +108,32 @@ function tableRows(rows) {
   return rows.map(cells => '<tr>' + cells.map(cell => '<td>' + cell + '</td>').join('') + '</tr>').join('');
 }
 
-// 清單預先依指定欄位排列，操作欄和單筆輸出只顯示標題。
-function table(headings, rows, { initial = 0, descending = false, actions = false, sortable = true } = {}) {
+// 短欄位保留固定寬度，名稱與內容欄平均分配剩餘空間。單位為 rem。
+const columnWidths = {
+  主機位址: 12, 環境: 6, 服務數: 6, '服務 Port': 7, 操作: 9,
+  類型: 9, 建立時間: 15, 時間: 15, 結果: 7, 狀態: 9, 執行者: 6,
+  序號: 5, 匯入結果: 8, 設定內容: 18, 目標與發布狀態: 17,
+};
+
+// 自訂輸出欄位可與系統欄位同名，依位置區分並允許長標題換行。
+function table(headings, rows, { initial = 0, descending = false, actions = false, sortable = true,
+  outputStart = headings.length, outputEnd = headings.length, hasIPv6 = false } = {}) {
   if (!rows.length) return blank('目前沒有資料');
-  const headers = headings.map((heading, index) => {
-    if (!sortable || (actions && index === headings.length - 1)) return '<th scope="col">' + html(heading) + '</th>';
-    const direction = index === initial ? ' aria-sort="' + (descending ? 'descending' : 'ascending') + '"' : '';
-    return '<th scope="col"' + direction + '><button type="button" data-sort-column>' + html(heading) + '</button></th>';
+  const widths = headings.map((heading, index) => {
+    if (index >= outputStart && index < outputEnd) return undefined;
+    if (heading === '主機位址' && (hasIPv6 || rows.some(row => row[index].includes(':')))) return 26;
+    return columnWidths[heading];
   });
-  return '<div class="table-responsive"><table class="table"><thead><tr>' +
+  const minWidth = widths.reduce((sum, width) => sum + (width ?? 9), 0);
+  const columns = widths.map(width => width ? '<col style="width:' + width + 'rem">' : '<col>').join('');
+  const headers = headings.map((heading, index) => {
+    const label = '<span>' + html(heading) + '</span>';
+    if (!sortable || (actions && index === headings.length - 1)) return '<th scope="col">' + label + '</th>';
+    const direction = index === initial ? ' aria-sort="' + (descending ? 'descending' : 'ascending') + '"' : '';
+    return '<th scope="col"' + direction + '><button type="button" data-sort-column>' + label + '</button></th>';
+  });
+  return '<div class="table-responsive"><table class="table" style="min-width:' + minWidth + 'rem">' +
+    '<colgroup>' + columns + '</colgroup><thead><tr>' +
     headers.join('') +
     '</tr></thead><tbody>' + tableRows(rows) +
     '</tbody></table></div>';
@@ -432,7 +449,7 @@ function hostList(main) {
     'placeholder="搜尋主機、IP、環境或服務，例如 PRD nginx">' +
     '<label class="check"><input type="checkbox" data-root-only>只看可用 root</label>' +
     '<button type="button" class="btn btn-outline-secondary" data-clear-hosts>清除篩選</button></div></header>' +
-    table(headings, rows(entries.slice(0, hostsPerPage))) +
+    table(headings, rows(entries.slice(0, hostsPerPage)), { hasIPv6: entries.some(({ host }) => host.host?.includes(':')) }) +
     '<div data-no-hosts hidden>' + blank('找不到符合條件的主機', '請調整關鍵字或清除篩選。') + '</div>' +
     '<div class="panel-body actions host-pagination" data-host-pages>' +
     '<button type="button" class="btn btn-outline-secondary" data-previous>上一頁</button>' +
@@ -1370,7 +1387,7 @@ function management(main, kind, id, type) {
 // 顯示命令步驟的狀態、解析結果和可展開的原始輸出。
 function stepDetails(step) {
   if (step.status === 'restricted') return '<div class="step muted">' + html(step.name) + ' · 僅管理員或有權查看的執行者可讀取。</div>';
-  const result = step.fields?.length ? table(step.fields.map(field => field.name), [step.fields.map(fieldValue)], { sortable: false })
+  const result = step.fields?.length ? table(step.fields.map(field => field.name), [step.fields.map(fieldValue)], { sortable: false, outputStart: 0 })
     : step.value === undefined ? '' : '<pre>' + html(typeof step.value === 'string' ? step.value : JSON.stringify(step.value, null, 2)) + '</pre>';
   const output = step.stdout !== undefined ? '<details><summary>原始輸出</summary><p>' +
     (step.httpStatus !== undefined ? 'HTTP ' + html(step.httpStatus) + '</p><pre>' + html(step.stdout)
@@ -1402,7 +1419,10 @@ function comparisonTables(run) {
     const rows = run.results.map((result, row) => [...resultCells(run.target, result),
       ...columns.map(name => fieldValue(steps[row]?.fields?.find(field => field.name === name))),
       status(steps[row]?.status || result.status)]);
-    panels.push(panel('<h2 class="panel-title">' + html(name) + ' · 批次比較</h2>' + table([...headings, ...columns, '狀態'], rows)));
+    const comparison = table([...headings, ...columns, '狀態'], rows, {
+      outputStart: headings.length, outputEnd: headings.length + columns.length,
+    });
+    panels.push(panel('<h2 class="panel-title">' + html(name) + ' · 批次比較</h2>' + comparison));
   }
   return panels.join('');
 }
