@@ -282,13 +282,66 @@ pre { margin-top: 8px; padding: 11px; background: var(--soft); border-radius: 8p
 .grant-host:has([data-host-grant]:checked) { background: var(--surface-soft); }
 [data-grant-summary] { background: var(--accent-soft); border-radius: 8px; color: var(--accent-ink); }
 .code-input { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .92rem; line-height: 1.6; resize: vertical; }
-.output-fields { display: grid; gap: 12px; }
+.template-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.template-editor .settings-section { min-width: 0; padding: clamp(12px, 2.5cqi, 22px); }
+.template-editor .form-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px 18px;
+}
+.template-editor .field { min-width: 0; align-content: start; grid-template-columns: minmax(0, 1fr); }
+.template-editor .form-select, .template-editor .form-control { min-width: 0; }
+.template-editor .form-select { padding-inline-end: 2.25rem; text-overflow: ellipsis; }
+.template-editor p { margin-bottom: 0; }
+.template-editor .form-grid > .check { align-self: end; min-height: 40px; margin: 0; }
+.template-editor .form-grid > small { margin-top: -6px; }
+.template-editor [data-selector-help] { display: block; margin-top: 5px; }
+.template-editor [data-template-mode="ssh"] { row-gap: 12px; }
+.template-editor [data-template-mode="http"] details { margin-top: 0; }
+.template-editor [data-template-mode="service"] p { margin-bottom: 12px; }
+.template-command-tools, .template-test-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+.template-command-tools select { flex: 1 1 16rem; max-width: 22rem; }
+.template-command-tools small, .template-test-tools small { flex: 1 1 16rem; }
+.output-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.output-fields:not(:empty) { margin-top: 16px; }
+.template-editor [data-output-field] { padding: clamp(12px, 2cqi, 18px); }
+.template-editor [data-output-field] > .tool-row {
+  border-bottom: 1px solid var(--bs-border-color);
+  padding-bottom: 10px;
+  color: var(--accent-ink);
+}
+.template-editor [data-remove-field] { font-size: .9rem; padding: 4px 10px; }
+.template-editor .template-filter { row-gap: 7px; }
+.template-editor .template-filter .check { grid-column: 1 / -1; min-height: 0; font-size: .92rem; }
+.template-editor [data-insert-variable] { align-self: end; }
+.template-editor [data-rule-line], .template-editor [data-rule-delimiter] { max-width: 24rem; }
+.template-editor [data-target-values]:empty, .template-editor [data-template-test-result]:empty { display: none; }
+.template-editor [data-target-values] { padding: 10px 14px; background: var(--soft); border-radius: 8px; font-size: .9rem; }
+.template-editor [data-template-sample] { padding-top: 16px; border-top: 1px solid var(--bs-border-color); }
+.template-editor [data-template-sample] h3 { font-size: 1rem; }
 .template-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 18px; align-items: start; }
 .template-preview > div { min-width: 0; }
 .template-preview [data-preview-result] { background: var(--soft); padding: 14px; border-radius: 10px; min-height: 120px; overflow-wrap: anywhere; }
 .template-preview [data-sample-ssh], .template-preview [data-sample-http] { display: grid; gap: 10px; margin-top: 10px; }
 .output-value { white-space: pre-wrap; overflow-wrap: anywhere; }
 .text-danger { color: #793a35; }
+@container (max-width: 36rem) {
+  .template-editor .form-grid, .template-editor .template-preview { grid-template-columns: minmax(0, 1fr); }
+  .template-editor .form-grid > .check { min-height: 0; }
+  .template-editor [data-rule-line], .template-editor [data-rule-delimiter] { max-width: none; }
+  .template-command-tools select { max-width: none; }
+}
 @container (max-width: 34rem) {
   .grant-host > .check { flex-wrap: wrap; }
   .grant-host > .check small { width: 100%; padding-inline-start: 1.6rem; }

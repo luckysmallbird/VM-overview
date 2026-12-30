@@ -391,20 +391,22 @@ function outputField(target, field = {}) {
     '<strong>輸出欄位</strong><button class="btn btn-outline-secondary" type="button" data-remove-field>移除</button></div>' +
     input('ruleName', '顯示名稱', field.name) +
     select('ruleSource', '資料來源', [['stdout', 'stdout / HTTP Body'], ['stderr', 'stderr'], ['exitCode', 'Exit Code'], ['httpStatus', 'HTTP 狀態碼']], field.source ?? 'stdout') +
-    '<div class="field">' + input('ruleFilter', '只保留包含此文字的行（選填）', field.filter, 'text', false) +
+    '<div class="full form-grid template-filter">' +
+    input('ruleFilter', '只保留包含此文字的行（選填）', field.filter, 'text', false) +
     variablePicker(target, 'ruleFilter') + checkbox('ruleFilterVariables', '代入目標變數', field.filterVariables) + '</div>' +
     select('ruleLineMode', '擷取行數', [['all', '全部'], ['first', '第一行'], ['last', '最後一行'], ['specific', '指定行數']], lineMode) +
-    '<div data-rule-line>' + input('ruleLine', '行數（負數從最後往前算）', line || 1, 'number') + '</div>' +
     select('ruleParser', '取值方式', [['text', '文字'], ['split', '以分隔符號取欄位'], ['json', 'JSON 欄位'], ['jsonMatch', 'JSON 陣列篩選'], ['key', '鍵值（KEY=value）'], ['regex', '正規表示式']], field.parser ?? 'text') +
+    '<div class="full" data-rule-line>' + input('ruleLine', '行數（負數從最後往前算）', line || 1, 'number') + '</div>' +
     '<div class="full form-grid" data-rule-match>' +
-    input('ruleArrayPath', '陣列路徑（最外層是陣列可留空）', field.arrayPath, 'text', false) +
+    input('ruleArrayPath', '陣列路徑（最外層可留空）', field.arrayPath, 'text', false) +
     input('ruleMatchPath', '比對欄位（例如 name）', field.matchPath) +
-    '<div class="field">' + input('ruleMatchValue', '等於（文字或變數）', field.matchValue) +
-    variablePicker(target, 'ruleMatchValue') + '</div>' +
+    input('ruleMatchValue', '等於（文字或變數）', field.matchValue) +
+    variablePicker(target, 'ruleMatchValue') +
     '<p class="full muted">逐筆精確比對，保留所有符合的項目。' +
     (target === 'service' ? '例如 pm2 jlist 可用 name 等於 {{service.pm2Name}}，再取 pm2_env.status。' : '') + '</p></div>' +
     '<div class="full form-grid" data-rule-split>' + select('ruleSeparator', '分隔符號', [['whitespace', '空白（連續空白合併）'], ['comma', '逗號'], ['tab', 'Tab'], ['custom', '自訂']], field.separator ?? 'whitespace') +
-    '<div data-rule-delimiter>' + input('ruleDelimiter', '自訂分隔符號', field.delimiter) + '</div>' + input('ruleColumn', '第幾個欄位（從 1 開始）', field.column ?? 1, 'number') + '</div>' +
+    input('ruleColumn', '第幾個欄位（從 1 開始）', field.column ?? 1, 'number') +
+    '<div class="full" data-rule-delimiter>' + input('ruleDelimiter', '自訂分隔符號', field.delimiter) + '</div></div>' +
     '<div class="full" data-rule-selector>' + input('ruleSelector', '取值設定', field.selector, 'text', false) + '<small class="muted" data-selector-help></small></div></fieldset>';
 }
 
@@ -425,13 +427,13 @@ function templateEditor(config, item, target) {
     select('shell', 'Shell', [['sh', 'sh'], ['bash', 'Bash'], ['bash-login', 'Bash 登入環境（bash -lc）'],
       ['login', 'SSH 登入預設 shell']], item.shell ?? (item.id && !item.mode ? 'login' : 'sh')) +
     checkbox('elevated', '以 root 身分執行', item.elevated) +
-    '<p class="full muted">依各主機的提權設定執行。使用 su root 時，標準輸出和錯誤訊息會合併在 stdout。</p>' +
+    '<small class="full muted">依各主機的提權設定執行。使用 su root 時，標準輸出和錯誤訊息會合併在 stdout。</small>' +
     '<label class="field full"><span>Shell Script / curl 命令</span><textarea name="command" class="form-control code-input" rows="9" spellcheck="false" placeholder="uname -r&#10;df -h /" required>' + html(item.command) + '</textarea></label>' +
-    '<p class="full muted">在目標主機上執行，可直接貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</p>' +
-    '<div class="full field">' + variablePicker(target, 'command') +
-    '<small>選擇變數即可插入游標位置。群查時每個目標會帶入自己的值。</small>' +
-    (target === 'service' ? '<small>例如 <code>pm2 status "$VM_PM2_NAME"</code>。若服務有設定 PM2_HOME，PM2 模板會自動套用。建議選擇 Bash 登入環境。</small>' : '') +
-    '</div></fieldset>' +
+    '<div class="full template-command-tools">' + variablePicker(target, 'command') +
+    '<small class="muted">選擇變數即可插入游標位置。群查時每個目標會帶入自己的值。</small></div>' +
+    '<small class="full muted">可貼上多行腳本或 curl，例如 <code>curl -sS http://localhost:8080/health</code>。Shell 需安裝在目標主機。</small>' +
+    (target === 'service' ? '<small class="full muted">例如 <code>pm2 status "$VM_PM2_NAME"</code>。若服務有設定 PM2_HOME，PM2 模板會自動套用。建議選擇 Bash 登入環境。</small>' : '') +
+    '</fieldset>' +
     '<fieldset class="full form-grid" data-template-mode="http">' +
     select('method', 'HTTP 方法', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(method => [method, method]), item.http?.method ?? 'GET') +
     input('url', 'HTTP(S) 網址', item.http?.url || (target === 'service' ? '{{service.address}}' : '')) +
@@ -453,9 +455,9 @@ function templateEditor(config, item, target) {
     '<p class="full muted">文字及欄位判定也要求命令正常退出或 HTTP 2xx。</p></section>' +
     '<section class="full settings-section"><h2 class="panel-title">測試與預覽</h2><div class="form-grid settings-body">' +
     targetPicker(config, target, 'testTarget', '測試與預覽目標') +
+    '<div class="full template-test-tools"><button type="button" class="btn btn-outline-secondary" data-test-template>執行測試</button>' +
+    '<small class="muted" data-template-test-message role="status">使用變數時請先選擇目標。切換目標會用相同的範例重新解析，只有按下「執行測試」才會連線。</small></div>' +
     '<div class="full muted output-value" data-target-values></div>' +
-    '<div class="actions"><button type="button" class="btn btn-outline-secondary" data-test-template>執行測試</button></div>' +
-    '<p class="full muted" data-template-test-message role="status">使用變數時請先選擇目標。切換目標會用相同的範例重新解析，只有按下「執行測試」才會連線。</p>' +
     '<div class="full" data-template-test-result></div><div class="full template-preview" data-template-sample>' +
     '<div><h3 class="panel-title">原始輸出</h3><label class="field settings-body"><span data-sample-label>stdout</span><textarea name="sample" class="form-control code-input" rows="8" spellcheck="false" placeholder="在此貼上範例輸出"></textarea></label>' +
     '<div data-sample-ssh>' + textarea('sampleStderr', 'stderr（選填）') + input('sampleExitCode', 'Exit Code', 0, 'number', false) + '</div>' +
@@ -549,7 +551,7 @@ export function editorFields(config, kind, item, target) {
           .map(template => [template.id, template.name + (template.published ? '' : '（草稿）')]), item.templates) +
         '<p class="full muted">命令會依這裡的順序執行。命令群內的每份模板都發布且適用於目標後，才會出現在執行選單。</p>';
     case 'templates':
-      return targetField + templateEditor(config, item, target);
+      return targetField + '<div class="full template-editor">' + templateEditor(config, item, target) + '</div>';
     case 'users':
       return input('username', '登入帳號', item.username) +
         select('role', '角色', Object.entries(roles), item.role ?? 'viewer') +
