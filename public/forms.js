@@ -10,6 +10,36 @@ export function byName(items) {
 }
 // 轉義文字中的 HTML 特殊字元。
 export const html = value => String(value ?? '').replace(/[&<>"']/g, symbol => escapeMap[symbol]);
+
+const statusNames = {
+  queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
+  attention: '有異常', skipped: '未執行', interrupted: '執行中斷', restricted: '無權查看',
+  unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
+  'host-key': '主機指紋不符', authentication: 'SSH 登入失敗',
+  configuration: '設定錯誤', command: '命令失敗', privilege: '提權失敗', parse: '解析失敗',
+  'output-limit': '輸出超過上限', error: '執行失敗',
+};
+
+// 只有明確成功的結果使用綠色，未知狀態也要提醒使用者。
+function statusTone(value) {
+  if (value === 'success' || value === 'completed') return 'success';
+  if (['queued', 'running', 'skipped', 'restricted'].includes(value)) return 'neutral';
+  return 'failed';
+}
+
+// 執行紀錄、明細和模板測試共用同一套標籤。
+export function status(value, label) {
+  const name = Object.hasOwn(statusNames, value) ? statusNames[value] : '執行失敗';
+  return '<span class="pill status-' + statusTone(value) + '">' + html(label ?? name) + '</span>';
+}
+
+// 失敗說明沿用標籤的警示色，保留原始訊息內容。
+export function statusMessage(value, message) {
+  if (!message) return '';
+  const style = statusTone(value) === 'failed' ? 'result-error' : 'muted';
+  return '<p class="' + style + '">' + html(message) + '</p>';
+}
+
 // 產生一個選項，依目前的值決定是否選取。
 export const option = (value, label, current, unpublished = false) =>
   '<option value="' + html(value) + '"' + (value === current ? ' selected' : '') +
@@ -262,12 +292,17 @@ export function configureTargetPicker(form) {
     item.remove();
     refresh();
   });
+  // 切換單一目標或群組時，清除上一個模式的搜尋條件。
+  function switchMode(mode) {
+    groupMode = mode === 'group';
+    search.value = environment.value = '';
+    for (const button of modes) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  }
+
   for (const button of modes) {
     button.addEventListener('click', () => {
       if (button.getAttribute('aria-pressed') === 'true') return;
-      groupMode = button.dataset.mode === 'group';
-      for (const mode of modes) mode.setAttribute('aria-pressed', String(mode === button));
-      search.value = environment.value = '';
+      switchMode(button.dataset.mode);
       const selected = picker.querySelector('input[type=radio]:checked');
       if (selected) {
         selected.checked = false;
@@ -277,6 +312,17 @@ export function configureTargetPicker(form) {
     });
   }
   refresh();
+
+  // 清單捷徑直接選取對應的單一目標或群組，沿用手動選擇的事件。
+  return value => {
+    const input = inputs.get(value);
+    if (!input || input.type !== 'radio') return;
+    switchMode(value.startsWith('group:') ? 'group' : 'single');
+    input.checked = true;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    const row = input.closest('label');
+    picker.querySelector('.picker-list').scrollTop = row.offsetTop - row.parentElement.offsetTop;
+  };
 }
 
 // 環境授權只需勾選，無須指定順序。

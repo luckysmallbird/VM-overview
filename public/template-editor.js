@@ -1,4 +1,4 @@
-import { formValue, html, option, options } from './forms.js';
+import { formValue, html, option, options, status, statusMessage } from './forms.js?v=2';
 import { targetVariables, variables, variableKeys, requiresPm2 } from './template-variables.js';
 
 // 取得輸出欄位內的指定控制項。
@@ -45,10 +45,9 @@ export function fieldValue(field) {
 
 // 顯示預覽或測試回傳的欄位、完整輸出與判定結果。
 function resultMarkup(result) {
-  const labels = { success: '成功', unhealthy: '未符合成功判定', parse: '解析異常', command: '命令失敗' };
-  const status = labels[result.status] || '執行失敗';
-  return '<div class="actions"><span class="pill status-' + (result.status === 'success' ? 'success' : 'attention') + '">' + html(status) + '</span></div>' +
-    (result.message ? '<p class="muted">' + html(result.message) + '</p>' : '') +
+  const label = result.status === 'unhealthy' ? '未符合成功判定' : undefined;
+  return '<div class="actions">' + status(result.status, label) + '</div>' +
+    statusMessage(result.status, result.message) +
     (result.fields?.length ? '<dl class="facts settings-body">' + result.fields.map(field => '<dt>' + html(field.name) + '</dt><dd>' + fieldValue(field) + '</dd>').join('') + '</dl>'
       : result.value !== undefined ? '<pre>' + fieldValue({ value: result.value }) + '</pre>' : '');
 }
@@ -199,7 +198,7 @@ export function configureTemplateEditor(form, api, config) {
           : { stderr: form.elements.sampleStderr.value, exitCode: Number(form.elements.sampleExitCode.value) }) });
       if (version === request) preview.innerHTML = resultMarkup(result);
     } catch (error) {
-      if (version === request) preview.textContent = error.message;
+      if (version === request) preview.innerHTML = statusMessage('error', error.message);
     }
   }
 
@@ -283,7 +282,7 @@ export function configureTemplateEditor(form, api, config) {
         update();
         schedule(true);
       }
-    } catch (error) { testMessage.textContent = error.message; }
+    } catch (error) { testResult.innerHTML = statusMessage('error', error.message); testMessage.textContent = '測試失敗。'; }
     finally { testing = false; test.disabled = false; }
   });
   update();

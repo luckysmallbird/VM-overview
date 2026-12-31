@@ -401,6 +401,11 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   });
 
   app.use('/api', (req, res) => res.status(404).json({ error: '找不到資料。' }));
+  // 每次載入頁面都確認前端版本，未變更的檔案仍可使用快取。
+  app.use((req, res, next) => {
+    res.set('Cache-Control', 'no-cache');
+    next();
+  });
   app.use(express.static(publicPath));
   app.get(/.*/, (req, res) => res.sendFile('index.html', { root: publicPath }));
   // 統一回傳 API 錯誤，並將未預期的錯誤記入伺服器日誌。

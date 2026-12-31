@@ -1,28 +1,18 @@
 import { html, button, select, option, options, names, roles, credentialKinds, sshOptions, sshCredentialName, byName, compareNames,
-  editorFields, formValue, configureRoster, hostOption, targetPicker, configureTargetPicker } from './forms.js';
-import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js';
+  editorFields, formValue, configureRoster, hostOption, targetPicker, configureTargetPicker, status, statusMessage } from './forms.js?v=2';
+import { configureTemplateEditor, templateFormValue, fieldValue } from './template-editor.js?v=2';
 
 const root = document.querySelector('#app');
 let config;
 let refreshTimer;
 const targets = { host: '主機', service: '服務' };
-const hostsPerPage = 10;
+const targetsPerPage = 10;
 const templateModes = { ssh: 'SSH Script', http: 'HTTP Request', service: '內建服務檢查' };
 const commandSections = ['templates', 'suites'];
 const managementSections = [
   { label: '主機與服務', sections: ['hosts', 'services'] },
   { label: '帳號與進階', sections: ['users', 'environments', 'credentials', 'jumps', 'host-json'] },
 ];
-const statusNames = {
-  queued: '等待', running: '執行中', completed: '已完成', success: '成功', failed: '失敗',
-  attention: '有異常', skipped: '未執行', interrupted: '執行中斷', restricted: '無權查看',
-  unhealthy: '服務異常', timeout: '逾時', connection: '無法連線',
-  'host-key': '主機指紋不符', authentication: 'SSH 登入失敗',
-  configuration: '設定錯誤', command: '命令失敗', privilege: '提權失敗', parse: '解析失敗',
-  'output-limit': '輸出超過上限', error: '執行失敗',
-};
-// 將執行狀態轉成有中文標籤的樣式。
-const status = value => '<span class="pill status-' + html(value) + '">' + html(statusNames[value] || value) + '</span>';
 // 以繁體中文格式顯示時間，沒有資料時顯示破折號。
 const date = value => value ? new Date(value).toLocaleString('zh-TW') : '—';
 // 將路徑片段編碼成網頁內的導覽路徑。
@@ -349,14 +339,17 @@ function runForm(container, target, record) {
     '<h2 class="panel-title">' + (target === 'host' ? '查詢主機' : '檢查服務') + '</h2><form id="run-form">' + banner +
     '<div class="form-grid form-actions">' + picker +
     select('preset', '命令模板或命令群', []) +
-    '<p class="full muted" data-run-help role="status"></p></div><div class="form-actions">' +
+    '<p class="full muted" data-run-help role="status"></p>' +
+    '<details class="full run-reasons" hidden><summary>為什麼有些命令不能執行？</summary><ul></ul></details></div><div class="form-actions">' +
     button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
   const form = container.querySelector('#run-form');
-  configureTargetPicker(form);
+  const selectTarget = configureTargetPicker(form);
   const selection = form.querySelector('[data-picker]') || form.elements.selection;
   const preset = form.elements.preset;
   const submit = form.querySelector('button[type="submit"]');
   const help = form.querySelector('[data-run-help]');
+  const restrictions = form.querySelector('.run-reasons');
+  let fromShortcut = false;
   let version = 0;
   // 拆開下拉選項中的類型與 ID。
   const split = value => [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
@@ -368,9 +361,13 @@ function runForm(container, target, record) {
   // 依所選目標向後端取得可執行的選項，排除已過期的回應。
   async function loadOptions() {
     const request = ++version;
+    const autoSelect = !fromShortcut;
+    fromShortcut = false;
     preset.innerHTML = option('', '請選擇', '');
     preset.disabled = true;
     submit.disabled = true;
+    restrictions.hidden = true;
+    restrictions.open = false;
     alert(form, '');
     const value = record ? selection.value : selection.querySelector('input:checked')?.value;
     if (!value) {
@@ -383,13 +380,15 @@ function runForm(container, target, record) {
       if (request !== version) return;
       const choices = byName(available).map(item => [item.type + ':' + item.id,
         item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（root）' : '')]);
-      const current = choices.length === 1 ? choices[0][0] : '';
+      const current = choices.length === 1 && autoSelect ? choices[0][0] : '';
       preset.innerHTML = option('', '請選擇', current) + options(choices, current);
       preset.disabled = !choices.length;
       submit.disabled = !current;
-      help.textContent = choices.length
-        ? reasons.join(' ')
-        : '此目標沒有可執行的命令。' + (reasons.length ? reasons.join(' ') : '請確認管理員已發布適用的模板。');
+      help.textContent = choices.length ? '可執行 ' + choices.length + ' 項。' + (current ? '' : '請選擇命令模板或命令群。')
+        : '此目標沒有可執行的命令。' + (reasons.length ? '' : '請確認管理員已發布適用的模板。');
+      restrictions.hidden = !reasons.length;
+      restrictions.open = !choices.length;
+      restrictions.querySelector('ul').innerHTML = reasons.map(reason => '<li>' + html(reason) + '</li>').join('');
     } catch (error) {
       if (request !== version) return;
       help.textContent = '重新選擇目標可再載入命令。';
@@ -413,44 +412,68 @@ function runForm(container, target, record) {
       selection.disabled = preset.disabled = false;
     }
   });
+
+  // 從清單進入時只選目標，命令需由使用者自行選擇。
+  return value => {
+    if (selection.disabled) return;
+    if (value) {
+      fromShortcut = true;
+      selectTarget(value);
+    }
+    form.closest('.panel').scrollIntoView({ block: 'start' });
+    form.querySelector('input[type=search]').focus({ preventScroll: true });
+  };
 }
 
-// 先比對全部可見主機，再依目前的排序取出這一頁。
-function hostPage(entries, { query, environments, rootOnly, page, column, direction }) {
+// 先比對全部可見目標，再依目前的排序取出這一頁。
+function targetPage(entries, { query, environments, rootOnly, port, page, column, direction }) {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const matches = entries.filter(({ host, keywords }) =>
+  const matches = entries.filter(({ host, record, keywords }) =>
     (!environments.size || environments.has(host.env)) && (!rootOnly || host.rootEnabled) &&
+    (!port || String(record.port) === port) &&
     terms.every(term => keywords.some(value => value.includes(term))));
   matches.sort((a, b) => compareValues(a.values[column], b.values[column], direction));
-  const start = page * hostsPerPage;
-  return { rows: matches.slice(start, start + hostsPerPage), total: matches.length, start };
+  const start = page * targetsPerPage;
+  return { rows: matches.slice(start, start + targetsPerPage), total: matches.length, start };
 }
 
-// 主機清單只顯示當頁資料，執行目標仍由下方表單獨立選擇。
-function hostList(main) {
-  if (!config.hosts.length) {
-    main.insertAdjacentHTML('beforeend', panel(blank('目前沒有可查看的主機')));
+// 主機和服務共用分頁與排序，依目標類型提供不同的篩選條件。
+function targetList(main, key, target) {
+  const label = targets[target];
+  const isHost = target === 'host';
+  if (!config[key].length) {
+    main.insertAdjacentHTML('beforeend', panel(blank('目前沒有可查看的' + label)));
     return;
   }
-  const deployments = servicesByHost();
-  const entries = byName(config.hosts).map(host => {
-    const services = deployments.get(host.id) || [];
-    const keywords = [host.name, host.host || '', host.env, ...services.map(service => service.name)];
-    return { host, keywords: keywords.map(value => value.toLocaleLowerCase()),
-      values: [host.name, host.host || null, host.env, services.length] };
+  const deployments = isHost ? servicesByHost() : null;
+  const entries = byName(config[key]).map(record => {
+    const host = isHost ? record : hostFor(record);
+    const services = deployments?.get(host.id) || [];
+    const keywords = [record.name, host.name, host.host || '', host.env, ...services.map(service => service.name)];
+    if (!isHost && record.port) keywords.push(String(record.port));
+    const values = isHost ? [host.name, host.host || null, host.env, services.length]
+      : [record.name, host.name, host.host || null, record.port ?? null, host.env];
+    return { record, host, keywords: keywords.map(value => value.toLocaleLowerCase()), values };
   });
-  const rows = items => items.map(({ host, values }) => [
-    hostLabel(host, path('hosts', host.id)), hostAddress(host), envBadge(host.env), String(values[3]),
-  ]);
-  const headings = ['主機', '主機位址', '環境', '服務數'];
+  const rows = items => items.map(({ record, host, values }) => {
+    const name = hostLabel(host, path('hosts', host.id));
+    const cells = isHost ? [name, hostAddress(host), envBadge(host.env), String(values[3])]
+      : [anchor(path(key, record.id), record.name), name, hostAddress(host), html(record.port ?? '—'), envBadge(host.env)];
+    if (allowedToRun()) cells.push('<button type="button" class="btn btn-outline-secondary script-action" data-run-target="' +
+      html('single:' + record.id) + '">執行 Script</button>');
+    return cells;
+  });
+  const headings = isHost ? ['主機', '主機位址', '環境', '服務數'] : ['服務', '所在主機', '主機位址', '服務 Port', '環境'];
+  if (allowedToRun()) headings.push('操作');
+  const hint = isHost ? '搜尋主機、IP、環境或服務，例如 PRD nginx' : '搜尋服務、主機、IP、環境或 Port';
+  const extra = isHost ? '<label class="check"><input type="checkbox" data-root-only>只看可用 root</label>'
+    : '<input type="search" class="form-control" data-port-filter aria-label="服務 Port（精確比對）" placeholder="服務 Port（精確）" inputmode="numeric">';
   main.insertAdjacentHTML('beforeend', '<section class="panel" data-host-list><header class="panel-body overview-tools">' +
     '<div class="tool-row"><span class="muted" role="status" data-host-range></span>' + environmentFilters() + '</div>' +
-    '<div class="host-search"><input type="search" class="form-control" aria-label="搜尋主機、IP、環境或服務" ' +
-    'placeholder="搜尋主機、IP、環境或服務，例如 PRD nginx">' +
-    '<label class="check"><input type="checkbox" data-root-only>只看可用 root</label>' +
+    '<div class="host-search"><input type="search" class="form-control" aria-label="' + hint + '" placeholder="' + hint + '">' + extra +
     '<button type="button" class="btn btn-outline-secondary" data-clear-hosts>清除篩選</button></div></header>' +
-    table(headings, rows(entries.slice(0, hostsPerPage)), { hasIPv6: entries.some(({ host }) => host.host?.includes(':')) }) +
-    '<div data-no-hosts hidden>' + blank('找不到符合條件的主機', '請調整關鍵字或清除篩選。') + '</div>' +
+    table(headings, rows(entries.slice(0, targetsPerPage)), { actions: allowedToRun(), hasIPv6: entries.some(({ host }) => host.host?.includes(':')) }) +
+    '<div data-no-hosts hidden>' + blank('找不到符合條件的' + label, '請調整關鍵字或清除篩選。') + '</div>' +
     '<div class="panel-body actions host-pagination" data-host-pages>' +
     '<button type="button" class="btn btn-outline-secondary" data-previous>上一頁</button>' +
     '<span class="muted" data-page-number></span>' +
@@ -458,6 +481,7 @@ function hostList(main) {
   const list = main.querySelector('[data-host-list]');
   const search = list.querySelector('input[type=search]');
   const rootOnly = list.querySelector('[data-root-only]');
+  const port = list.querySelector('[data-port-filter]');
   const previous = list.querySelector('[data-previous]');
   const next = list.querySelector('[data-next]');
   const clear = list.querySelector('[data-clear-hosts]');
@@ -473,26 +497,31 @@ function hostList(main) {
   }
 
   function draw() {
-    const result = hostPage(entries, { query: search.value, rootOnly: rootOnly.checked, environments, page, column, direction });
+    const result = targetPage(entries, { query: search.value, rootOnly: rootOnly?.checked, port: port?.value.trim(),
+      environments, page, column, direction });
     const end = result.start + result.rows.length;
     list.querySelector('tbody').innerHTML = tableRows(rows(result.rows));
     list.querySelector('.table-responsive').hidden = !result.total;
     list.querySelector('[data-no-hosts]').hidden = Boolean(result.total);
+    const unit = isHost ? '台' : '項';
     list.querySelector('[data-host-range]').textContent = result.total
-      ? '第 ' + (result.start + 1) + '–' + end + ' 台，共 ' + result.total + ' 台' : '符合條件的主機共 0 台';
-    const pageCount = Math.ceil(result.total / hostsPerPage);
+      ? '第 ' + (result.start + 1) + '–' + end + ' ' + unit + '，共 ' + result.total + ' ' + unit
+      : '符合條件的' + label + '共 0 ' + unit;
+    const pageCount = Math.ceil(result.total / targetsPerPage);
     list.querySelector('[data-host-pages]').hidden = pageCount <= 1;
     list.querySelector('[data-page-number]').textContent = '第 ' + (page + 1) + ' / ' + pageCount + ' 頁';
     previous.disabled = page === 0;
     next.disabled = end >= result.total;
-    clear.disabled = !search.value && !rootOnly.checked && !environments.size;
+    clear.disabled = !search.value && !rootOnly?.checked && !port?.value && !environments.size;
   }
 
   search.addEventListener('input', firstPage);
-  rootOnly.addEventListener('change', firstPage);
+  rootOnly?.addEventListener('change', firstPage);
+  port?.addEventListener('input', firstPage);
   clear.addEventListener('click', () => {
     search.value = '';
-    rootOnly.checked = false;
+    if (rootOnly) rootOnly.checked = false;
+    if (port) port.value = '';
     list.querySelector('[data-env=""]').click();
     search.focus();
   });
@@ -510,8 +539,12 @@ function hostList(main) {
 }
 
 // 顯示主機或服務清單，指定 ID 時切換至明細。
-function inventory(main, key, id) {
+function inventory(main, key, id, groupId) {
   const target = key === 'hosts' ? 'host' : 'service';
+  if (groupId) {
+    const group = byId('groups', groupId);
+    if (!allowedToRun() || group?.target !== target) return missing(main);
+  }
   if (id) {
     const record = byId(key, id);
     if (!record) return missing(main);
@@ -532,26 +565,19 @@ function inventory(main, key, id) {
     return;
   }
   const add = admin() ? anchor(path('manage', key, 'new'), '新增' + targets[target], 'btn btn-primary') : '';
-  const jump = target === 'host' && allowedToRun() && config.hosts.length
+  const jump = allowedToRun() && config[key].length
     ? '<button type="button" class="btn btn-outline-secondary" data-jump-run>前往執行命令</button>' : '';
   main.innerHTML = '<div class="tool-row">' + pageTitle(targets[target] + '清單') + (jump ? actionRow(jump + add) : add) + '</div>' +
     '<p class="page-intro">瀏覽詳細資料，或選擇單一目標及群組執行。</p>';
-  if (target === 'host') hostList(main);
-  else {
-    const rows = byName(config.services).map(service => {
-      const host = hostFor(service);
-      return [anchor(path(key, service.id), service.name), hostLabel(host, path('hosts', host.id)), hostAddress(host),
-        html(service.port ?? '—'), envBadge(host.env)];
-    });
-    main.insertAdjacentHTML('beforeend', '<section class="panel">' + table(['服務', '所在主機', '主機位址', '服務 Port', '環境'], rows) + '</section>');
-  }
-  runForm(main, target);
+  targetList(main, key, target);
+  const showRun = runForm(main, target);
   if (jump) {
-    main.querySelector('[data-jump-run]').addEventListener('click', () => {
-      const form = main.querySelector('#run-form');
-      form.closest('.panel').scrollIntoView({ block: 'start' });
-      form.querySelector('input[type=search]').focus({ preventScroll: true });
+    main.querySelector('[data-jump-run]').addEventListener('click', () => showRun());
+    main.querySelector('[data-host-list]').addEventListener('click', event => {
+      const button = event.target.closest('[data-run-target]');
+      if (button) showRun(button.dataset.runTarget);
     });
+    if (groupId) showRun('group:' + groupId);
   }
 }
 
@@ -560,35 +586,101 @@ function missing(main) {
   main.innerHTML = pageTitle('找不到資料', '這筆資料可能已變更，或目前帳號沒有查看權限。') + action(path(''), '回到首頁');
 }
 
+// 第一次展開時才建立表格，收合後保留使用者選擇的排序。
+function groupMemberTable(type, members) {
+  const headings = type === 'host' ? ['主機', '主機位址'] : ['服務', '所在主機', '主機位址'];
+  const rows = members.map(({ record, host }) => {
+    const cells = [hostLabel(host), hostAddress(host)];
+    return type === 'host' ? cells : [html(record.name), ...cells];
+  });
+  return table(headings, rows);
+}
+
 // 顯示主機群組與服務群組，或開啟指定群組的編輯表單。
 function groupPage(main, target, id) {
   if (target && id) {
     if (!allowedToRun() || !targets[target]) return missing(main);
     return renderEditor(main, 'groups', id, target, path('groups'));
   }
-  main.innerHTML = pageTitle('群組', '儲存常用的主機或服務組合。') + banner;
+  main.innerHTML = pageTitle('群組') + banner +
+    '<div class="group-search"><input class="form-control" type="search" aria-label="搜尋群組" ' +
+    'placeholder="搜尋群名、主機、服務或 IP"><span class="muted" role="status"></span></div>';
+  const search = main.querySelector('.group-search input');
+  const count = main.querySelector('.group-search [role="status"]');
+  const entries = [];
+  let active = null;
+
+  // 在兩個分區之間共用展開狀態，避免多份成員清單占滿頁面。
+  function closeGroup() {
+    if (!active) return;
+    active.button.setAttribute('aria-expanded', 'false');
+    active.panel.hidden = true;
+    active = null;
+  }
+
   for (const type of Object.keys(targets)) {
     const items = byName(config.groups.filter(group => group.target === type));
-    const headings = type === 'host' ? ['主機', '主機位址'] : ['服務', '所在主機', '主機位址'];
-    const groups = items.map(group => {
-      const controls = allowedToRun() && (admin() || group.owner === config.user.id)
-        ? actionRow(action(path('groups', type, group.id), '編輯') + deleteControl('groups', group)) : '';
-      const members = group.members.map(id => byId(type === 'host' ? 'hosts' : 'services', id) || { name: '—' });
-      const rows = byName(members).map(member => {
-        if (type === 'host') {
-          return [hostLabel(member), hostAddress(member)];
-        }
-        const host = hostFor(member);
-        return [html(member.name), hostLabel(host), hostAddress(host)];
-      });
-      return '<div class="group-members"><div class="panel-body tool-row"><strong>' + html(group.name) +
-        '</strong>' + controls + '</div>' + table(headings, rows) + '</div>';
+    const groups = items.map((group, index) => {
+      const run = allowedToRun() ? action(path(type === 'host' ? 'hosts' : 'services', 'run-group', group.id), '執行 Script') : '';
+      const edit = allowedToRun() && (admin() || group.owner === config.user.id)
+        ? action(path('groups', type, group.id), '編輯') + deleteControl('groups', group) : '';
+      const controls = run || edit ? actionRow(run + edit) : '';
+      const panelId = 'group-' + type + '-' + index;
+      return '<div class="group-members"><div class="group-row">' +
+        '<button type="button" class="group-toggle" aria-expanded="false" aria-controls="' + panelId + '">' +
+        '<strong>' + html(group.name) + '</strong><span class="pill">' + group.members.length + ' 個成員</span>' +
+        '<span class="group-show">查看成員</span><span class="group-hide">收合成員</span></button>' +
+        controls + '</div><div id="' + panelId + '" class="group-list" hidden></div></div>';
     });
-    main.insertAdjacentHTML('beforeend', '<section class="panel"><header class="panel-body tool-row"><h2 class="panel-title">' +
+    main.insertAdjacentHTML('beforeend', '<section class="panel" data-group-type="' + type + '"><header class="panel-body tool-row"><h2 class="panel-title">' +
       targets[type] + '群組</h2>' + (allowedToRun() ? action(path('groups', type, 'new'), '新增群組') : '') + '</header>' +
-      (groups.join('') || blank('目前沒有資料')) + '</section>');
+      groups.join('') + (items.length ? '<div data-group-empty hidden>' + blank('沒有符合條件的群組') + '</div>'
+        : blank('目前沒有資料')) + '</section>');
+    const section = main.querySelector('[data-group-type="' + type + '"]');
+    section.querySelectorAll('.group-members').forEach((row, index) => {
+      const group = items[index];
+      const records = group.members.map(id => byId(type === 'host' ? 'hosts' : 'services', id) || { name: '—' });
+      const members = byName(records).map(record => ({ record, host: type === 'host' ? record : hostFor(record) }));
+      const terms = [group.name, ...members.flatMap(({ record, host }) => [record.name, host?.name, host?.host])];
+      const button = row.querySelector('.group-toggle');
+      const panel = row.querySelector('.group-list');
+      const entry = { row, button, panel, terms: terms.filter(Boolean).map(term => term.toLocaleLowerCase()) };
+      entries.push(entry);
+      button.addEventListener('click', () => {
+        const opening = active !== entry;
+        closeGroup();
+        if (!opening) return;
+        if (!panel.firstElementChild) panel.innerHTML = groupMemberTable(type, members);
+        panel.hidden = false;
+        button.setAttribute('aria-expanded', 'true');
+        active = entry;
+        button.scrollIntoView({ block: 'nearest' });
+      });
+    });
   }
-  attachDelete(main, 'groups', () => groupPage(main));
+
+  // 搜尋只篩選群組，展開後仍顯示該群的完整成員。
+  function filterGroups() {
+    const query = search.value.trim().toLocaleLowerCase();
+    let visible = 0;
+    for (const { row, terms } of entries) {
+      row.hidden = !terms.some(term => term.includes(query));
+      if (!row.hidden) visible += 1;
+    }
+    if (active?.row.hidden) closeGroup();
+    count.textContent = visible + ' 個群組';
+    for (const empty of main.querySelectorAll('[data-group-empty]')) {
+      empty.hidden = Boolean(empty.parentElement.querySelector('.group-members:not([hidden])'));
+    }
+  }
+  search.addEventListener('input', filterGroups);
+  filterGroups();
+  attachDelete(main, 'groups', () => {
+    groupPage(main);
+    const next = main.querySelector('.group-search input');
+    next.value = search.value;
+    next.dispatchEvent(new Event('input'));
+  });
 }
 
 // 在同頁新增 SSH 或提權 的登入資料，成功後選用該筆資料。
@@ -1291,7 +1383,7 @@ function importPreview(rows) {
     const detail = row.error ? html(row.error) : changes ? '<details' + (row.action === 'update' ? ' open' : '') +
       '><summary>查看設定（' + row.changes.length + ' 個欄位）</summary><dl class="facts settings-body">' + changes + '</dl></details>' : '—';
     return [String(row.row), hostLabel({ ...row, name: row.name || '未命名' }) + '<div class="muted">' + html(row.id || '自動產生 ID') + '</div>', hostAddress(row),
-      '<span class="pill status-' + (row.action === 'invalid' ? 'attention' : 'success') + '">' + html(labels[row.action]) + '</span>', detail];
+      status(row.action === 'invalid' ? 'attention' : 'success', labels[row.action]), detail];
   });
   return '<p role="status">' + html(summary) + '</p>' + table(['序號', '主機 / ID', '主機位址', '匯入結果', '設定內容'], items, { initial: 1 });
 }
@@ -1394,7 +1486,7 @@ function stepDetails(step) {
       : '退出碼 ' + html(step.exitCode) + '</p><pre>stdout\n' + html(step.stdout) + '\n\nstderr\n' + html(step.stderr)) + '</pre></details>' : '';
   return '<div class="step"><div class="step-title"><strong>' + html(step.name) + '</strong>' + status(step.status) +
     '<small class="muted">' + html(date(step.checkedAt)) + '</small></div>' +
-    (step.message ? '<p>' + html(step.message) + '</p>' : '') + result + output + '</div>';
+    statusMessage(step.status, step.message) + result + output + '</div>';
 }
 
 // 批次比較與單筆結果共用執行當時的主機資料。
@@ -1536,9 +1628,11 @@ function runCounts(run) {
     .map(([key, count]) => labels[key] + ' ' + count).join(' · ') || '—';
 }
 
-// 區分已完成的批次是否還有異常目標。
+// 批次仍在執行時也要提醒已出現的異常，保留目前的進度文字。
 function runStatus(run) {
-  return status(run.status === 'completed' && run.counts?.attention ? 'attention' : run.status);
+  const abnormal = run.counts?.attention || run.counts?.interrupted;
+  if (abnormal && run.status === 'running') return status('attention', '執行中 · 有異常');
+  return status(abnormal && run.status === 'completed' ? 'attention' : run.status);
 }
 
 // 顯示執行摘要或明細，並更新尚未完成的結果。
@@ -1568,7 +1662,7 @@ async function results(main, id, previousSelection) {
   if (selection !== previousSelection) main.querySelector('.run-overview').innerHTML = selection;
   main.querySelector('[data-run-status]').innerHTML =
     actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
-    (run.message ? '<p>' + html(run.message) + '</p>' : '');
+    statusMessage(run.status, run.message);
   main.querySelector('[data-run-results]').innerHTML = comparisonTables(run) +
     run.results.map(result => {
       const cells = resultCells(run.target, result);
@@ -1603,7 +1697,10 @@ async function render() {
   const [page = '', one, two, three] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   const main = layout(page, one);
   if (page === '') overview(main);
-  else if (page === 'hosts' || page === 'services') inventory(main, page, one);
+  else if (page === 'hosts' || page === 'services') {
+    if (one === 'run-group' && two) inventory(main, page, undefined, two);
+    else inventory(main, page, one);
+  }
   else if (page === 'groups') await groupPage(main, one, two);
   else if (page === 'manage') await management(main, one, two, three);
   else if (page === 'runs') await results(main, one);
