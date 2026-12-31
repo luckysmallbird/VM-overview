@@ -10,6 +10,7 @@ export const maxPasswordLength = 256;
 
 const initial = {
   environments,
+  pacing: { seconds: 60, finishedAt: null, active: false },
   users: [], hosts: [], services: [], jumps: [], credentials: [], groups: [], suites: [], runs: [],
   templates: [
     { id: 'kernel', name: 'Kernel 版本', target: 'host', command: 'uname -r', parser: 'text' },

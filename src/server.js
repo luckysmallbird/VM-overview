@@ -3,19 +3,20 @@ import express from 'express';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { createStore, InputError, maxPasswordLength, verifyPassword } from './store.js';
 import { canAccessTarget, deleteEntity, hasElevation, hostFor, httpSettings, planHostImport, resolveRun, runOptions, saveEntity, sshTestTarget,
   serviceTemplateIssue, templateSettings, templateOutputSettings, visibleConfiguration } from './config.js';
 import { targetVariables } from '../public/template-variables.js';
-import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh } from './execute.js';
+import { ExecutionError, evaluateOutput, execute, parseOutput, testSsh, sshSession } from './execute.js';
 
 const publicPath = fileURLToPath(new URL('../public/', import.meta.url));
 const sessionDuration = 8 * 60 * 60 * 1000;
-const batchLimit = 4;
 
 // 標記中斷的批次，以及還沒執行或尚未完成的目標。
 function failRun(run, message) {
   run.status = 'failed';
+  delete run.waitUntil;
   run.message = message;
   run.finishedAt = new Date().toISOString();
   for (const result of run.results) {
@@ -32,7 +33,45 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   const pending = new Map();
   const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: process.env.COOKIE_SECURE === 'true' };
   let queue = Promise.resolve();
-  let activeTests = 0;
+  let testing = false;
+
+  // 全站共用一個執行時段，先記下開始狀態，避免重啟後立即再次連線。
+  async function reserveHost() {
+    return store.transaction(async () => {
+      const pacing = await store.read('pacing');
+      const now = Date.now();
+      const until = (pacing.finishedAt || 0) + pacing.seconds * 1000;
+      if (pacing.active) throw new InputError('上一台主機尚未結束，請稍後再試。', 429);
+      if (until > now) return until;
+      await store.save('pacing', { ...pacing, active: true });
+      return 0;
+    });
+  }
+
+  // 從主機全部命令結束後才開始計算間隔，失敗也適用。
+  async function finishHost() {
+    await store.transaction(async () => {
+      const pacing = await store.read('pacing');
+      await store.save('pacing', { ...pacing, active: false, finishedAt: Date.now() });
+    });
+  }
+
+  // 互動式測試只接受立即可執行的請求，避免使用者離開後才連線。
+  async function runTest(action) {
+    if (testing || pending.size) throw new InputError('已有測試或批次執行中，請等候結束後再按一次。', 429);
+    testing = true;
+    try {
+      const until = await reserveHost();
+      if (until) {
+        const remaining = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+        throw new InputError('主機連線間隔中，請等 ' + remaining + ' 秒後再按一次。', 429);
+      }
+      try { return await action(); }
+      finally { await finishHost(); }
+    } finally {
+      testing = false;
+    }
+  }
 
   app.disable('x-powered-by');
   app.set('query parser', false);
@@ -98,7 +137,22 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
   app.get('/api/config', async (req, res) => {
     const { id, username, role, elevated } = req.account;
     const config = await store.configuration();
-    res.json({ user: { id, username, role, elevated }, ...visibleConfiguration(config, req.account) });
+    res.json({ user: { id, username, role, elevated }, intervalSeconds: config.pacing.seconds,
+      ...visibleConfiguration(config, req.account) });
+  });
+
+  // 只有管理員能設定全站的主機間隔，保留目前執行狀態與上次結束時間。
+  app.put('/api/pacing', async (req, res) => {
+    const seconds = req.body?.seconds;
+    if (!Number.isSafeInteger(seconds) || seconds < 60 || seconds > 86400) {
+      throw new InputError('主機間隔須為 60 至 86400 秒的整數。');
+    }
+    await store.transaction(async () => {
+      const account = (await store.read('users')).find(user => user.id === req.account.id && user.active);
+      if (account?.role !== 'admin') throw new InputError('權限不足。', 403);
+      await store.save('pacing', { ...await store.read('pacing'), seconds });
+    });
+    res.json({ seconds });
   });
 
   // 讓管理員取得指紋、測試 SSH 登入或提權。
@@ -112,9 +166,10 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     const target = sshTestTarget(req.body, config, discover, elevated);
     if (elevated && (step === 'su') !== Boolean(target.suCredentialId)) throw new InputError('提權方式與測試項目不符。');
     try {
-      const result = await testSsh(store, config, target, discover, elevated);
+      const result = await runTest(() => testSsh(store, config, target, discover, elevated));
       res.status(result.ok === false ? 400 : 200).json(result);
     } catch (error) {
+      if (error instanceof InputError) throw error;
       throw new InputError(error instanceof ExecutionError ? error.message : '無法測試 SSH 連線。請確認登入資料及主機設定。');
     }
   });
@@ -185,10 +240,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     if (issue) throw issue;
     if (template.envs.length && !template.envs.includes(host.env)) throw new InputError('測試目標不在模板開放的環境。');
     if (template.elevated && !hasElevation(host)) throw new InputError('測試主機尚未啟用提權。');
-    if (activeTests >= batchLimit) throw new InputError('模板測試正在執行，請稍後再試。', 429);
-    activeTests += 1;
-    try { res.json(await executor(store, config, candidate, template)); }
-    finally { activeTests -= 1; }
+    res.json(await runTest(() => executor(store, config, candidate, template)));
   });
 
   // 新增環境，並檢查名稱格式與重複項目。
@@ -275,7 +327,10 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     if (!results.length && !admin) return null;
     const counts = { success: 0, attention: 0, skipped: 0, interrupted: 0, queued: 0, running: 0 };
     for (const result of results) {
-      if (Object.hasOwn(counts, result.status)) counts[result.status] += 1;
+      // 尚在執行的目標若已有失敗，立即提醒，但每個目標只計算一次。
+      const abnormal = result.status === 'running' && result.steps.some(step => !['success', 'restricted'].includes(step.status));
+      const status = abnormal ? 'attention' : result.status;
+      if (Object.hasOwn(counts, status)) counts[status] += 1;
     }
     // 舊紀錄只有已執行的步驟，取最完整的一筆，保留當時的命令順序。
     const steps = results.reduce((longest, result) => result.steps.length > longest.length ? result.steps : longest, []);
@@ -283,6 +338,12 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       ? commands.map(command => command.elevated && !mayReadElevated ? '提權結果' : command.name)
       : steps.map(step => step.name);
     const complete = results.length === recorded.length;
+    if (!complete) {
+      delete summary.currentHost;
+      delete summary.hostCount;
+      delete summary.waitUntil;
+    }
+    if (summary.waitUntil) summary.waitSeconds = Math.max(0, Math.ceil((summary.waitUntil - Date.now()) / 1000));
     const showSuite = complete && !commands?.some(command => command.elevated && !mayReadElevated);
     return { ...summary, results, resultsCount: results.length, counts, commandNames: visibleCommands,
       groupName: complete ? groupName : undefined, suiteName: showSuite ? suiteName : undefined,
@@ -320,47 +381,79 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
     });
   }
 
-  // 派送前重新驗證權限和設定，再分批執行並更新結果。
+  // 每條命令都重新檢查整批的授權、目標、連線資料及模板。
+  async function verifyRun(userId, request, signature) {
+    const config = await store.configuration();
+    const user = config.users.find(item => item.id === userId && item.active);
+    if (!user) throw new InputError('帳號已停用。', 403);
+    const selected = resolveRun(config, user, request);
+    if (signature !== runSignature(selected, config)) throw new InputError('目標或模板已有更新，請重新送出。', 409);
+    return { config, selected };
+  }
+
+  // 等待期間顯示倒數，醒來時重新核對最新設定。
+  async function waitForHost(id) {
+    while (true) {
+      const until = await reserveHost();
+      if (!until) return;
+      await updateRun(id, run => { run.waitUntil = until; });
+      await wait(Math.max(0, until - Date.now()));
+    }
+  }
+
+  // 同一台主機的所有目標依序執行，每條命令完成就儲存結果。
   async function dispatch(id, userId, request, signature) {
+    let session;
     try {
-      const config = await store.configuration();
-      const user = config.users.find(item => item.id === userId && item.active);
-      if (!user) throw new InputError('帳號已停用。', 403);
-      const selected = resolveRun(config, user, request);
-      if (signature !== runSignature(selected)) throw new InputError('目標或模板已有更新，請重新送出。', 409);
+      const { config, selected } = await verifyRun(userId, request, signature);
+      session = sshSession(store, config);
       await updateRun(id, run => { run.status = 'running'; });
-      const { candidates, templates } = selected;
-      for (let offset = 0; offset < candidates.length; offset += batchLimit) {
-        const batch = candidates.slice(offset, offset + batchLimit);
-        await updateRun(id, run => {
-          for (let index = 0; index < batch.length; index += 1) run.results[offset + index].status = 'running';
-        });
-        const completed = await Promise.allSettled(batch.map(async (candidate, index) => {
-          const steps = [];
-          for (const template of templates) {
-            const result = await executor(store, config, candidate, template);
-            steps.push({ ...result, name: template.name, version: template.version, elevated: template.elevated, checkedAt: new Date().toISOString() });
-          }
+      const { batches, templates } = selected;
+      for (const [position, batch] of batches.entries()) {
+        await waitForHost(id);
+        try {
           await updateRun(id, run => {
-            run.results[offset + index].steps = steps;
-            run.results[offset + index].status = steps.every(step => step.status === 'success') ? 'success' : 'attention';
+            delete run.waitUntil;
+            run.currentHost = position + 1;
           });
-        }));
-        const failure = completed.find(item => item.status === 'rejected');
-        if (failure) throw failure.reason;
+          for (const index of batch.indices) {
+            await updateRun(id, run => { run.results[index].status = 'running'; });
+            for (const [stepIndex, template] of templates.entries()) {
+              const current = await verifyRun(userId, request, signature);
+              const result = session.unavailable(batch.route)
+                ? { status: 'skipped', message: 'SSH 連線已中斷，未重新登入。' }
+                : await executor(store, current.config, current.selected.candidates[index], template, session);
+              await updateRun(id, run => {
+                const target = run.results[index];
+                target.steps.push({ ...result, name: template.name, version: template.version,
+                  elevated: template.elevated, checkedAt: new Date().toISOString() });
+                if (stepIndex === templates.length - 1) {
+                  target.status = target.steps.every(step => step.status === 'success') ? 'success' : 'attention';
+                }
+              });
+            }
+          }
+        } finally {
+          const keep = new Set(batches.slice(position + 1).flatMap(item => item.route.map(hop => hop.key)));
+          session.close(keep);
+          await finishHost();
+        }
       }
       await updateRun(id, run => { run.status = 'completed'; run.finishedAt = new Date().toISOString(); });
     } catch (error) {
       await updateRun(id, run => failRun(run, error instanceof InputError ? error.message : '無法完成這次執行。'));
+    } finally {
+      session?.close();
     }
   }
 
-  // 記錄目標與模板版本，用來偵測排隊期間的變更。
-  function runSignature(selected) {
+  // 僅在記憶體比較本次使用的設定，不把憑證內容寫入紀錄。
+  function runSignature(selected, config) {
+    const hops = selected.batches.flatMap(batch => batch.route.map(item => item.hop));
+    const credentials = new Set(hops.flatMap(hop => [hop.credentialId, hop.suCredentialId, hop.sudoCredentialId]));
     return JSON.stringify({
-      targets: selected.candidates.map(({ record, host }) => [record.id, host.id, host.env, host.host,
-        selected.target === 'service' ? record.port : null]),
-      templates: selected.templates.map(template => [template.id, template.version]),
+      targets: selected.candidates, hops, templates: selected.templates,
+      credentials: config.credentials.filter(item => credentials.has(item.id)),
     });
   }
 
@@ -371,13 +464,15 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
 
   // 驗證查詢目標，建立新的執行紀錄並加入佇列。
   app.post('/api/runs', async (req, res) => {
-    if (pending.size >= 20) throw new InputError('查詢佇列已滿，請稍後再試。', 429);
     const request = req.body || {};
     const config = await store.configuration();
     const selected = resolveRun(config, req.account, request);
+    if (testing) throw new InputError('目前正在測試連線，請稍後再送出。', 429);
+    if (pending.size >= 20) throw new InputError('查詢佇列已滿，請稍後再試。', 429);
     const run = {
       id: randomUUID(), target: selected.target, submittedBy: req.account.username, submittedById: req.account.id, status: 'queued',
       createdAt: new Date().toISOString(),
+      hostCount: selected.batches.length, currentHost: 0,
       // 保存提交時的名稱和順序，避免日後修改設定影響歷史紀錄。
       groupName: selected.group?.name, suiteName: selected.suite?.name,
       commands: selected.templates.map(({ name, elevated }) => ({ name, elevated })),
@@ -393,7 +488,7 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
       pending.delete(run.id);
       throw error;
     }
-    const signature = runSignature(selected);
+    const signature = runSignature(selected, config);
     queue = queue.then(() => dispatch(run.id, req.account.id, request, signature))
       .catch(error => console.error('執行紀錄寫入失敗', error.code || error.name))
       .finally(() => pending.delete(run.id));
@@ -424,6 +519,8 @@ export function createApp({ store = createStore(), executor = execute } = {}) {
 async function start() {
   const store = createStore();
   await store.transaction(async () => {
+    const pacing = await store.read('pacing');
+    if (pacing.active) await store.save('pacing', { ...pacing, active: false, finishedAt: Date.now() });
     const runs = await store.read('runs');
     const unfinished = runs.filter(run => ['queued', 'running'].includes(run.status));
     if (!unfinished.length) return;

@@ -155,6 +155,36 @@ export function templateMode(template) {
   return template.mode || (template.target === 'service' ? 'service' : 'ssh');
 }
 
+// 依實際連線路徑識別主機，同一台機器的多個服務一起執行。
+export function sshRoute(config, host) {
+  const hops = [...(host.jumps || []).map(id => find(config.jumps, id)), host];
+  if (hops.some(hop => !hop)) throw new InputError('找不到設定中的跳板。');
+  const addresses = hops.map(hop => [hop.host.toLowerCase(), hop.port ?? 22]);
+  return hops.map((hop, index) => ({
+    hop, key: JSON.stringify(addresses.slice(0, index + 1)),
+  }));
+}
+
+// 同一路徑只能用一組登入資料，避免重複連線或誤用其他帳號。
+export function hostBatches(config, candidates) {
+  const batches = new Map();
+  const logins = new Map();
+  for (const [index, candidate] of candidates.entries()) {
+    const route = sshRoute(config, candidate.host);
+    for (const { hop, key } of route) {
+      const login = JSON.stringify([hop.username, hop.credentialId, hop.fingerprint?.replace(/=$/, '')]);
+      if (logins.has(key) && logins.get(key) !== login) {
+        throw new InputError('同一 SSH 路徑有不同的登入設定，請分開執行。');
+      }
+      logins.set(key, login);
+    }
+    const key = route.at(-1).key;
+    if (!batches.has(key)) batches.set(key, { route, indices: [] });
+    batches.get(key).indices.push(index);
+  }
+  return [...batches.values()];
+}
+
 // 解密 HTTP 請求的內容，供實際執行與管理員編輯使用。
 export function httpSettings(store, template) {
   const { method, url, payload, headers = '', body = '' } = template.http;
@@ -655,7 +685,8 @@ export function runOptions(config, user, input) {
     else if (templates.length) options.push({ type: 'suite', id: suite.id, name: suite.name,
       elevated: templates.some(template => template.elevated) });
   }
-  return { options, reasons: [...reasons] };
+  return { options, reasons: [...reasons], hosts: hostBatches(config, candidates).length,
+    targets: candidates.length, seconds: config.pacing?.seconds ?? 60 };
 }
 
 // 驗證指定命令能對所有目標執行，有越權就拒絕整批。
@@ -669,5 +700,5 @@ export function resolveRun(config, user, input) {
     const issue = templateIssue(template, target, candidates, user);
     if (issue) throw issue;
   }
-  return { target, candidates, templates, group, suite };
+  return { target, candidates, templates, group, suite, batches: hostBatches(config, candidates) };
 }

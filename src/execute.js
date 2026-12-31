@@ -1,7 +1,7 @@
 import { Client } from 'ssh2';
 import { createHash, randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import { httpSettings, templateMode } from './config.js';
+import { httpSettings, sshRoute, templateMode } from './config.js';
 import { targetVariables, variables } from '../public/template-variables.js';
 
 const outputLimit = 64 * 1024;
@@ -71,8 +71,8 @@ function collect(client, command, password, signal, diagnosis) {
       shellQuote('exec </dev/null\n' + command) : command;
     if (diagnosis) diagnosis.waitingForSudo = true;
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    client.once('end', () => reject(new ExecutionError('connection', 'SSH 連線在取得結果前關閉。')));
     client.exec(invocation, (error, stream) => {
+      if (signal.aborted) return stream?.close();
       if (error) return reject(new ExecutionError('command', 'SSH 伺服器拒絕執行命令。'));
       let size = 0;
       let sent = false;
@@ -136,8 +136,8 @@ function collectSu(client, command, password, signal, diagnosis) {
   return new Promise((resolve, reject) => {
     diagnosis.waitingForSu = true;
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    client.once('end', () => reject(new ExecutionError('connection', 'SSH 連線在取得結果前關閉。')));
     client.exec(invocation, { pty }, (error, stream) => {
+      if (signal.aborted) return stream?.close();
       if (error) return reject(new ExecutionError('privilege', '無法開啟 su root 所需的 SSH 終端機或執行命令。'));
       let output = '';
       let size = 0;
@@ -197,30 +197,46 @@ function suFailure(output, diagnosis, started) {
 function redact(value, secrets) {
   let result = value;
   const variants = new Set(secrets.filter(Boolean).flatMap(secret => [secret, ...secret.split(/\r?\n/).filter(Boolean)]));
-  for (const secret of variants) result = result.replaceAll(secret, '[已遮蔽]');
+  // 登入密碼若是提權密碼的一部分，先遮蔽完整的較長密碼。
+  for (const secret of [...variants].sort((a, b) => b.length - a.length)) {
+    result = result.replaceAll(secret, '[已遮蔽]');
+  }
   return result;
 }
 
-// 傳遞已確認的 SSH 連線，或只觀察目的地主機金鑰。
-async function withSshRoute(store, config, host, signal, action, discover = false) {
-  const clients = [];
-  const secrets = [];
-  try {
-    const route = [...host.jumps.map(id => config.jumps.find(jump => jump.id === id)), host];
-    for (const [index, hop] of route.entries()) {
-      if (!hop) throw new ExecutionError('configuration', '找不到設定中的跳板。');
-      const destination = index === route.length - 1;
+// 每批只建立一次各段連線。失敗或斷線也保留紀錄，避免下一條命令重新登入。
+export function sshSession(store, config) {
+  const connections = new Map();
+
+  // 首次使用才連線，純 HTTP 查詢不會建立 SSH 連線。
+  async function open(host, signal, discover = false) {
+    const route = sshRoute(config, host);
+    const secrets = [];
+    let previous;
+    for (const { hop, key } of route) {
+      const destination = hop === host;
       const observe = discover && destination;
       const label = destination ? '目的主機' : '跳板「' + hop.name + '」';
-      const previous = clients.at(-1);
       const expected = hop.fingerprint?.replace(/=$/, '');
       let fingerprint;
       try {
+        signal.throwIfAborted();
         const credential = observe ? null : secretFor(store, config, hop.credentialId);
         if (credential) secrets.push(credential.value, credential.passphrase);
-        const socket = previous ? await forward(previous, hop.host, hop.port, signal) : undefined;
+        if (connections.has(key)) {
+          previous = connections.get(key);
+          previous.lifetime.signal.throwIfAborted();
+          continue;
+        }
+        const lifetime = new AbortController();
         const client = new Client();
-        clients.push(client);
+        connections.set(key, { client, lifetime });
+        const disconnected = () => lifetime.abort(new ExecutionError('connection', 'SSH 連線已中斷，未重新登入。'));
+        client.on('error', disconnected);
+        client.once('end', disconnected);
+        client.once('close', disconnected);
+        const socket = previous ? await forward(previous.client, hop.host, hop.port, signal) : undefined;
+        socket?.once('close', disconnected);
         await connect(client, {
           host: hop.host, port: hop.port, sock: socket, username: observe ? 'host-key-check' : hop.username,
           readyTimeout: 120000,
@@ -233,7 +249,13 @@ async function withSshRoute(store, config, host, signal, action, discover = fals
             return !observe && fingerprint === expected;
           },
         }, signal);
+        previous = connections.get(key);
       } catch (error) {
+        const failed = connections.get(key);
+        if (failed) {
+          failed.lifetime.abort(error);
+          failed.client.destroy();
+        }
         if (signal.aborted) throw signal.reason;
         if (observe && fingerprint) return fingerprint;
         if (fingerprint && fingerprint !== expected) {
@@ -246,15 +268,32 @@ async function withSshRoute(store, config, host, signal, action, discover = fals
         throw new ExecutionError('connection', '無法連線至' + label + '。請確認位址、SSH 埠與跳板路徑。');
       }
     }
-    return await action(clients.at(-1), secrets);
-  } finally {
-    for (const client of clients.reverse()) client.destroy();
+    return { ...previous, secrets };
   }
+
+  // 已完成的主機立即斷線，後面仍會使用的共用跳板保留到最後一次使用。
+  function close(keep = new Set()) {
+    for (const [key, { client, lifetime }] of [...connections].reverse()) {
+      if (keep.has(key)) continue;
+      lifetime.abort(new ExecutionError('connection', 'SSH 連線已關閉。'));
+      client.destroy();
+      connections.delete(key);
+    }
+  }
+  // 只要有一段連線中斷，就停止派送這台主機的剩餘命令。
+  const unavailable = route => route.some(({ key }) => connections.get(key)?.lifetime.signal.aborted);
+  return { open, close, unavailable };
 }
 
-// 依序連過跳板，再執行一般或提權的 SSH 命令。
-async function runSsh(store, config, host, command, elevated, signal, diagnosis) {
-  return withSshRoute(store, config, host, signal, async (client, secrets) => {
+// 每條命令各自開啟通道，提權密碼只用於當次執行。
+async function runSsh(store, config, host, command, elevated, signal, session, diagnosis) {
+  const connection = await session.open(host, signal);
+  const { client, secrets, lifetime } = connection;
+  const channel = new AbortController();
+  const abort = () => channel.abort(signal.reason || lifetime.signal.reason);
+  signal.addEventListener('abort', abort);
+  lifetime.signal.addEventListener('abort', abort);
+  try {
     if (diagnosis) diagnosis.sshConnected = true;
     const useSu = elevated && host.suCredentialId;
     const credentialId = elevated && (host.suCredentialId || host.sudoCredentialId);
@@ -270,19 +309,28 @@ async function runSsh(store, config, host, command, elevated, signal, diagnosis)
     const invocation = elevated && !password ? 'sudo -n -- sh -c ' + shellQuote(command) : command;
     try {
       signal.throwIfAborted();
+      lifetime.signal.throwIfAborted();
       const result = useSu
-        ? await collectSu(client, command, password, signal, diagnosis || {})
-        : await collect(client, invocation, password, signal, diagnosis);
+        ? await collectSu(client, command, password, channel.signal, diagnosis || {})
+        : await collect(client, invocation, password, channel.signal, diagnosis);
       if (diagnosis) return result;
       result.stdout = redact(result.stdout, secrets);
       result.stderr = redact(result.stderr, secrets);
       return result;
     } catch (error) {
+      if (signal.aborted || error.code === 'output-limit') {
+        lifetime.abort(error);
+        client.destroy();
+      }
       if (signal.aborted) throw signal.reason;
+      if (lifetime.signal.aborted && error.code !== 'output-limit') throw lifetime.signal.reason;
       if (error instanceof ExecutionError) throw error;
       throw new ExecutionError('command', 'SSH 命令執行中斷。');
     }
-  });
+  } finally {
+    signal.removeEventListener('abort', abort);
+    lifetime.signal.removeEventListener('abort', abort);
+  }
 }
 
 // 依 sudo 的回應提供固定的診斷訊息，避免回傳遠端輸出或密碼。
@@ -308,7 +356,7 @@ function sudoFailure(result, diagnosis, marker) {
 }
 
 // 只比對本次測試的 UID，避免登入訊息或其他輸出干擾判斷。
-async function testElevation(store, config, target, signal) {
+async function testElevation(store, config, target, signal, session) {
   const diagnosis = {
     sshConnected: false, usesPassword: Boolean(target.suCredentialId || target.sudoCredentialId),
     promptMatched: false, passwordSent: false, exitCode: null,
@@ -316,7 +364,7 @@ async function testElevation(store, config, target, signal) {
   const marker = 'VM_UID_' + randomBytes(16).toString('hex') + '=';
   const command = 'uid=$(id -u) || exit 1\nprintf "\\n%s%s\\n" ' + shellQuote(marker) + ' "$uid"';
   try {
-    const result = await runSsh(store, config, target, command, true, signal, diagnosis);
+    const result = await runSsh(store, config, target, command, true, signal, session, diagnosis);
     diagnosis.exitCode = result.exitCode;
     if (result.exitCode === 0 && result.stdout.split(/\r?\n/).includes(marker + '0')) {
       return { ok: true, diagnosis };
@@ -344,14 +392,16 @@ async function testElevation(store, config, target, signal) {
 
 // 取得主機指紋、驗證 SSH 登入，或確認 sudo 身分為 root。
 export async function testSsh(store, config, target, discover, elevated = false) {
+  const session = sshSession(store, config);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', 'SSH 連線逾時。請確認位址、埠號及跳板路徑。')), 20000);
   try {
-    if (elevated) return await testElevation(store, config, target, controller.signal);
-    const result = await withSshRoute(store, config, target, controller.signal, () => ({ ok: true }), discover);
-    return discover ? { fingerprint: result } : result;
+    if (elevated) return await testElevation(store, config, target, controller.signal, session);
+    const result = await session.open(target, controller.signal, discover);
+    return discover ? { fingerprint: result } : { ok: true };
   } finally {
     clearTimeout(timeout);
+    session.close();
   }
 }
 
@@ -570,14 +620,14 @@ socket.once('connect', () => {
 });`;
 
 // 以登入帳號的 Bash 環境查詢 PM2，名稱與路徑只作為資料傳入。
-async function checkPm2(store, config, host, record, signal) {
+async function checkPm2(store, config, host, record, signal, session) {
   const script = [
     'command -v pm2 >/dev/null || exit 20',
     'command -v node >/dev/null || exit 24',
     record.pm2Home ? 'export PM2_HOME=' + shellQuote(record.pm2Home) : '',
     'node -e ' + shellQuote(pm2Probe) + ' -- ' + shellQuote(record.address),
   ].join('\n');
-  const output = await runSsh(store, config, host, 'bash -lc ' + shellQuote(script), false, signal);
+  const output = await runSsh(store, config, host, 'bash -lc ' + shellQuote(script), false, signal, session);
   const errors = {
     20: '找不到 PM2，請確認 SSH 登入帳號的 Bash 登入環境可以執行 pm2。',
     21: '無法連到 PM2，請確認服務已啟動，並檢查 SSH 帳號與 PM2_HOME。',
@@ -597,7 +647,8 @@ async function checkPm2(store, config, host, record, signal) {
 }
 
 // 執行單一主機命令或服務檢查，回傳整理後的狀態與結果。
-export async function execute(store, config, candidate, template) {
+export async function execute(store, config, candidate, template, sharedSession) {
+  const session = sharedSession || sshSession(store, config);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new ExecutionError('timeout', '執行逾時。')), template.timeout * 1000);
   const { record, host } = candidate;
@@ -612,7 +663,7 @@ export async function execute(store, config, candidate, template) {
       return { ...output, ...await evaluateOutput(output, template, mode, targetVariables(candidate, template.target)) };
     }
     if (mode === 'service' && record.check === 'pm2') {
-      return await checkPm2(store, config, host, record, controller.signal);
+      return await checkPm2(store, config, host, record, controller.signal, session);
     }
     if (mode === 'service' && record.check === 'http') {
       let response;
@@ -628,7 +679,7 @@ export async function execute(store, config, candidate, template) {
 
     const command = mode === 'service' ? 'systemctl is-active -- ' + shellQuote(record.address)
       : template.mode ? shellCommand(candidate, template) : template.command;
-    output = await runSsh(store, config, host, command, template.elevated, controller.signal);
+    output = await runSsh(store, config, host, command, template.elevated, controller.signal, session);
     if (mode === 'service') {
       const value = output.stdout.trim();
       const known = ['inactive', 'failed', 'activating', 'deactivating', 'reloading', 'unknown'].includes(value);
@@ -652,5 +703,6 @@ export async function execute(store, config, candidate, template) {
       message: error instanceof ExecutionError ? error.message : '執行失敗。' };
   } finally {
     clearTimeout(timeout);
+    if (!sharedSession) session.close();
   }
 }

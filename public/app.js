@@ -11,7 +11,7 @@ const templateModes = { ssh: 'SSH Script', http: 'HTTP Request', service: '內�
 const commandSections = ['templates', 'suites'];
 const managementSections = [
   { label: '主機與服務', sections: ['hosts', 'services'] },
-  { label: '帳號與進階', sections: ['users', 'environments', 'credentials', 'jumps', 'host-json'] },
+  { label: '帳號與進階', sections: ['users', 'pacing', 'environments', 'credentials', 'jumps', 'host-json'] },
 ];
 // 以繁體中文格式顯示時間，沒有資料時顯示破折號。
 const date = value => value ? new Date(value).toLocaleString('zh-TW') : '—';
@@ -340,6 +340,7 @@ function runForm(container, target, record) {
     '<div class="form-grid form-actions">' + picker +
     select('preset', '命令模板或命令群', []) +
     '<p class="full muted" data-run-help role="status"></p>' +
+    '<p class="full muted" data-run-plan role="status" hidden></p>' +
     '<details class="full run-reasons" hidden><summary>為什麼有些命令不能執行？</summary><ul></ul></details></div><div class="form-actions">' +
     button(target === 'host' ? '執行查詢' : '執行檢查') + '</div></form>'));
   const form = container.querySelector('#run-form');
@@ -348,11 +349,29 @@ function runForm(container, target, record) {
   const preset = form.elements.preset;
   const submit = form.querySelector('button[type="submit"]');
   const help = form.querySelector('[data-run-help]');
+  const plan = form.querySelector('[data-run-plan]');
+  let estimate;
   const restrictions = form.querySelector('.run-reasons');
   let fromShortcut = false;
   let version = 0;
   // 拆開下拉選項中的類型與 ID。
   const split = value => [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
+  // 同一台主機只計一次間隔，最後一台完成後不再等待。
+  function showPlan() {
+    plan.hidden = !preset.value || !estimate;
+    if (plan.hidden) return;
+    const [mode, id] = split(preset.value);
+    const commands = mode === 'suite' ? byId('suites', id)?.templates.length : 1;
+    if (!commands || !estimate.hosts) {
+      plan.hidden = true;
+      return;
+    }
+    const { hosts, targets, seconds } = estimate;
+    const total = (hosts - 1) * seconds;
+    const duration = total >= 60 ? Math.floor(total / 60) + ' 分' + (total % 60 ? ' ' + total % 60 + ' 秒' : '') : total + ' 秒';
+    plan.textContent = hosts + ' 台主機 · ' + targets * commands + ' 次命令 · ' +
+      (total ? '每台完成後等 ' + seconds + ' 秒，合計等待 ' + duration + '（另計排隊和執行時間）' : '單台主機，另計排隊和執行時間');
+  }
   // 將個別目標或群組轉成查詢 API 的格式。
   function requested(value) {
     const [mode, id] = split(value);
@@ -365,6 +384,8 @@ function runForm(container, target, record) {
     fromShortcut = false;
     preset.innerHTML = option('', '請選擇', '');
     preset.disabled = true;
+    plan.hidden = true;
+    estimate = undefined;
     submit.disabled = true;
     restrictions.hidden = true;
     restrictions.open = false;
@@ -376,14 +397,16 @@ function runForm(container, target, record) {
     }
     help.textContent = '正在載入可用命令…';
     try {
-      const { options: available, reasons } = await api('runs/options', 'POST', requested(value));
+      const { options: available, reasons, hosts, targets: targetCount, seconds } = await api('runs/options', 'POST', requested(value));
       if (request !== version) return;
+      estimate = { hosts, targets: targetCount, seconds };
       const choices = byName(available).map(item => [item.type + ':' + item.id,
         item.name + (item.type === 'suite' ? '（命令群）' : '') + (item.elevated ? '（root）' : '')]);
       const current = choices.length === 1 && autoSelect ? choices[0][0] : '';
       preset.innerHTML = option('', '請選擇', current) + options(choices, current);
       preset.disabled = !choices.length;
       submit.disabled = !current;
+      showPlan();
       help.textContent = choices.length ? '可執行 ' + choices.length + ' 項。' + (current ? '' : '請選擇命令模板或命令群。')
         : '此目標沒有可執行的命令。' + (reasons.length ? '' : '請確認管理員已發布適用的模板。');
       restrictions.hidden = !reasons.length;
@@ -398,7 +421,10 @@ function runForm(container, target, record) {
   selection.addEventListener('change', event => {
     if (event.target.name === 'selection') void loadOptions();
   });
-  preset.addEventListener('change', () => { submit.disabled = !preset.value; });
+  preset.addEventListener('change', () => {
+    submit.disabled = !preset.value;
+    showPlan();
+  });
   void loadOptions();
   attachSubmit(form, async data => {
     if (!data.preset) throw new Error('請先選擇可執行的命令。');
@@ -1359,6 +1385,21 @@ function credentialManagement(main) {
   attachDelete(main, 'credentials', () => management(main, 'credentials'));
 }
 
+// 管理員設定全站兩台主機之間的等待時間。
+function pacingSettings(main) {
+  main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">主機間隔</h2>' +
+    '<p class="muted">同一台主機的命令會連續執行。全部完成後，才開始計算下一台的等待時間。所有帳號、SSH 測試和 HTTP 查詢都共用此設定。</p>' +
+    '<form id="pacing" class="form-actions">' + banner +
+    '<label class="field"><span>間隔秒數（60 至 86400）</span><input class="form-control" name="seconds" type="number" min="60" max="86400" required value="' +
+    html(config.intervalSeconds ?? 60) + '"></label><div class="form-actions">' + button('儲存間隔') + '</div></form>'));
+  const form = main.querySelector('#pacing');
+  attachSubmit(form, async data => {
+    const result = await api('pacing', 'PUT', data);
+    config.intervalSeconds = result.seconds;
+    alert(form, '已儲存。每台主機完成後等待 ' + result.seconds + ' 秒。', false);
+  });
+}
+
 // 顯示現有環境，並提供新增環境的表單。
 function environmentSettings(main) {
   main.insertAdjacentHTML('beforeend', panel('<h2 class="panel-title">環境</h2><div class="pills settings-body">' +
@@ -1466,11 +1507,12 @@ function management(main, kind, id, type) {
   }
   const primaryNav = managementSections.map(group =>
     managementLink(group.sections[0], group.label, active.sections[0])).join('');
-  const sectionLabels = { ...names, credentials: '共用登入資料', environments: '環境', 'host-json': '主機 JSON' };
+  const sectionLabels = { ...names, pacing: '主機間隔', credentials: '共用登入資料', environments: '環境', 'host-json': '主機 JSON' };
   const secondaryNav = active.sections.map(key => managementLink(key, sectionLabels[key], section)).join('');
   main.innerHTML = pageTitle('設定管理', '') + '<nav class="secondary-nav management-sections" aria-label="管理分區">' + primaryNav +
     '</nav><nav class="secondary-nav management-items" aria-label="' + active.label + '設定">' + secondaryNav + '</nav>';
-  if (section === 'environments') environmentSettings(main);
+  if (section === 'pacing') pacingSettings(main);
+  else if (section === 'environments') environmentSettings(main);
   else if (section === 'host-json') hostJsonSettings(main);
   else if (section === 'credentials') credentialManagement(main);
   else managementList(main, section);
@@ -1635,6 +1677,14 @@ function runStatus(run) {
   return status(abnormal && run.status === 'completed' ? 'attention' : run.status);
 }
 
+// 以伺服器回報的剩餘秒數顯示進度，避免本機時間差影響倒數。
+function hostProgress(run) {
+  if (!run.hostCount || run.status !== 'running') return '';
+  const progress = run.waitUntil ? '已完成 ' + run.currentHost + ' / ' + run.hostCount + ' 台主機 · ' +
+    '距下一台約 ' + run.waitSeconds + ' 秒' : '第 ' + Math.max(1, run.currentHost) + ' / ' + run.hostCount + ' 台主機';
+  return '<p class="muted">' + html(progress) + '</p>';
+}
+
 // 顯示執行摘要或明細，並更新尚未完成的結果。
 async function results(main, id, previousSelection) {
   if (!id) {
@@ -1662,7 +1712,7 @@ async function results(main, id, previousSelection) {
   if (selection !== previousSelection) main.querySelector('.run-overview').innerHTML = selection;
   main.querySelector('[data-run-status]').innerHTML =
     actionRow(runStatus(run) + '<span>' + html(runCounts(run)) + '</span>' + action(path('runs'), '回到紀錄')) +
-    statusMessage(run.status, run.message);
+    hostProgress(run) + statusMessage(run.status, run.message);
   main.querySelector('[data-run-results]').innerHTML = comparisonTables(run) +
     run.results.map(result => {
       const cells = resultCells(run.target, result);
